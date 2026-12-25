@@ -1,30 +1,22 @@
 <template>
   <div class="agent-page">
-    <section class="hero page-card">
-      <div>
-        <p class="eyebrow">V0.4.0 · PERSISTENT RESEARCH AGENT</p>
-        <h2>从研究目标到可核验报告</h2>
-        <p class="muted">
-          Agent 会持久化计划、按依赖调度只读工具，并依据中间检索结果触发一次受控重规划。
-          外部 arXiv 摘要不会被标注为全文页码证据。
-        </p>
-      </div>
-      <div class="dimensions">
-        <el-tag effect="plain" type="success">v0.4.0 正式版本</el-tag>
-        <el-tag effect="plain" type="success">只读工具白名单</el-tag>
-      </div>
+    <section class="workspace-intro">
+      <p class="eyebrow">AUTONOMOUS RESEARCH WORKSPACE</p>
+      <h2>研究成果工作台</h2>
+      <p class="muted">
+        输入值得探索的研究问题，由自主科研 Agent 检索文献、核验证据、推进研究步骤，并形成可追溯的最终报告。
+      </p>
     </section>
 
     <section class="goal-card page-card">
       <div class="goal-heading">
         <div>
-          <p class="eyebrow">RESEARCH OBJECTIVE</p>
-          <h3>定义本轮研究目标</h3>
+          <p class="eyebrow">开始一项研究</p>
+          <h3>你希望研究什么问题？</h3>
           <p class="muted">
-            目标越具体，计划节点与证据检索越容易核验。当前执行限制为只读工具。
+            描述研究主题、对象和希望回答的问题。目标越明确，检索与证据分析越容易形成可核验成果。
           </p>
         </div>
-        <el-tag effect="plain" type="success">v0.4.0 正式版本</el-tag>
       </div>
       <el-input
         v-model="goal"
@@ -36,8 +28,8 @@
         @keydown.ctrl.enter="createPlan"
       />
       <div class="goal-actions">
-        <span class="muted">
-          预算：8 节点 / 12 次工具调用 / 3 次 arXiv 请求 / 180 秒
+        <span class="budget-note">
+          本次研究将按当前预算运行：最多 8 个研究步骤、12 次资料工具调用、3 次外部文献请求和 180 秒执行时间。
         </span>
         <div class="goal-buttons">
           <el-button
@@ -46,7 +38,7 @@
             :disabled="goal.trim().length < 5 || planCreating"
             @click="createRunAutomatically"
           >
-            旧模式直接执行
+            直接开始研究
           </el-button>
           <el-button
             type="primary"
@@ -70,43 +62,52 @@
     <section v-if="!run && !creating" class="agent-empty page-card">
       <div class="empty-mark"><Cpu /></div>
       <div>
-        <h3>从目标到可核验执行轨迹</h3>
+        <h3>从研究问题到可核验成果</h3>
         <p>
-          Agent 会持久化计划、按依赖调度工具，并将本地全文证据与 arXiv 外部摘要分开标注。
-          计划失败、重试和取消状态会保留在实际执行记录中。
+          提交研究目标后，你可以先查看研究计划，也可以直接让 Agent 开始工作。
+          最终报告形成前，页面会持续展示真实研究进度；完成后，报告正文与证据来源将成为页面核心内容。
         </p>
         <div class="capability-list">
-          <span>只读工具白名单</span>
-          <span>运行时证据校验</span>
-          <span>受控动态重规划</span>
-          <span>最大 180 秒</span>
+          <span>检索本地论文与外部文献</span>
+          <span>核验来源与页码定位</span>
+          <span>保留研究路线调整记录</span>
+          <span>形成可追溯研究报告</span>
         </div>
-        <ol class="agent-pipeline" aria-label="Agent 执行阶段">
-          <li><strong>Planner</strong><span>生成可编辑计划与依赖关系</span></li>
-          <li><strong>Executor</strong><span>按预算调用只读工具并记录轨迹</span></li>
-          <li><strong>Evidence</strong><span>校验本地 Chunk 或标记 arXiv 摘要</span></li>
-          <li><strong>Report</strong><span>汇总引用证据并保留可恢复任务</span></li>
+        <ol class="agent-pipeline" aria-label="研究成果形成过程">
+          <li><strong>明确问题</strong><span>梳理研究主题与关注维度</span></li>
+          <li><strong>探索证据</strong><span>查找相关论文并核验可追溯来源</span></li>
+          <li><strong>综合研究</strong><span>比较方法、发现证据缺口并调整路线</span></li>
+          <li><strong>形成报告</strong><span>汇总结论、引用、局限与待研究问题</span></li>
         </ol>
       </div>
     </section>
 
     <template v-if="run">
-      <section class="overview page-card">
+      <section class="research-overview page-card">
         <div class="overview-main">
+          <p class="eyebrow">研究概览</p>
           <div class="status-line">
-            <el-tag :type="statusType(run.status)">{{ statusLabel(run.status) }}</el-tag>
-            <el-tag v-if="run.plan" effect="plain">
-              {{ planSourceLabel(run.plan.generated_by) }}
+            <el-tag :type="currentRunStatusType">
+              {{ currentRunStatusLabel }}
             </el-tag>
-            <el-tag v-if="run.plan?.edited_by_user" type="warning" effect="plain">
-              用户已调整
+            <el-tag
+              v-if="run.plan?.edited_by_user"
+              type="warning"
+              effect="plain"
+            >
+              用户已调整计划
             </el-tag>
-            <el-tag v-if="run.plan" effect="plain">
-              计划 v{{ run.plan.version }}
-            </el-tag>
-            <span class="run-id mono">{{ run.run_id }}</span>
           </div>
-          <h3>{{ run.topic || "正在理解研究目标…" }}</h3>
+          <div
+            v-if="runStatusNotice"
+            class="run-status-explanation"
+            :class="runStatusNotice.tone"
+            role="status"
+          >
+            <strong>{{ runStatusNotice.title }}</strong>
+            <p>{{ runStatusNotice.description }}</p>
+          </div>
+          <h2>{{ run.topic || "正在明确本次研究主题…" }}</h2>
           <p class="muted">{{ run.research_question || run.goal }}</p>
           <div class="dimensions">
             <el-tag
@@ -117,63 +118,73 @@
               {{ dimension }}
             </el-tag>
           </div>
-          <div v-if="run.plan_estimate" class="plan-estimate">
-            <span>预计 {{ run.plan_estimate.node_count }} 节点</span>
-            <span>{{ run.plan_estimate.tool_call_estimate }} 次工具调用</span>
-            <span>{{ run.plan_estimate.arxiv_request_estimate }} 次 arXiv</span>
-            <span>{{ run.plan_estimate.llm_call_estimate }} 次工具内 LLM 调用</span>
-          </div>
-          <div class="worker-state">
-            <el-tag
-              size="small"
-              effect="plain"
-              :type="run.worker_state.lease_status === 'active' ? 'success' : 'info'"
-            >
-              Worker 租约 {{ run.worker_state.lease_status }}
-            </el-tag>
-            <span>Generation {{ run.worker_state.lease_generation }}</span>
-            <span>恢复 {{ run.worker_state.resume_count }} 次</span>
-            <span v-if="run.worker_state.heartbeat_at">
-              最近心跳 {{ formatDateTime(run.worker_state.heartbeat_at) }}
-            </span>
-          </div>
-          <div class="run-progress">
-            <div>
-              <span>计划节点完成度</span>
-              <strong>{{ completedNodeCount }} / {{ run.nodes.length || run.budget.max_nodes }}</strong>
+          <div class="overview-actions">
+            <div v-if="isDraft" class="draft-actions">
+              <el-button plain @click="openPlanEditor">编辑研究计划</el-button>
+              <el-button
+                type="primary"
+                :loading="confirmingPlan"
+                @click="confirmPlan"
+              >
+                确认并开始执行
+              </el-button>
             </div>
-            <el-progress
-              :percentage="nodeCompletionPercent"
-              :show-text="false"
-              :stroke-width="6"
-            />
+            <el-button
+              v-else-if="canCancel"
+              type="danger"
+              plain
+              :loading="cancelling"
+              @click="cancelRun"
+            >
+              取消任务
+            </el-button>
           </div>
         </div>
-        <div class="metrics">
-          <div><strong>{{ run.usage.tool_calls }}</strong><span>工具调用</span></div>
-          <div><strong>{{ run.usage.llm_calls }}</strong><span>LLM 调用</span></div>
-          <div><strong>{{ run.usage.arxiv_requests }}</strong><span>arXiv 请求</span></div>
-          <div><strong>{{ run.replan_count }}</strong><span>动态重规划</span></div>
+
+        <div class="research-stats">
+          <article>
+            <span>任务状态</span>
+            <strong>{{ currentRunStatusLabel }}</strong>
+            <small>
+              {{ completedNodeCount }} / {{ run.nodes.length || run.budget.max_nodes }} 个研究步骤已完成
+            </small>
+          </article>
+          <article>
+            <span>报告生成状态</span>
+            <strong>{{ reportGenerationStatusLabel }}</strong>
+            <small>
+              {{ report?.report.generation_mode === "fallback" ? "已明确标注证据缺失或降级生成" : "报告状态来自后端持久化记录" }}
+            </small>
+          </article>
+          <article>
+            <span>实际纳入论文</span>
+            <strong>{{ includedPaperCount === null ? "—" : includedPaperCount }}</strong>
+            <small>
+              {{ includedPaperCount === null ? "仅在最终报告来源可可靠识别时统计" : "按最终报告中的论文或 arXiv 标识去重" }}
+            </small>
+          </article>
+          <article>
+            <span>报告采用的有效证据</span>
+            <strong>{{ reportEvidenceCount === null ? "—" : reportEvidenceCount }}</strong>
+            <small>
+              {{ reportEvidenceCount === null ? "最终报告形成后显示" : "来自最终报告的 valid_source_count" }}
+            </small>
+          </article>
         </div>
-        <div v-if="isDraft" class="draft-actions">
-          <el-button plain @click="openPlanEditor">编辑计划</el-button>
-          <el-button
-            type="primary"
-            :loading="confirmingPlan"
-            @click="confirmPlan"
-          >
-            确认并开始执行
-          </el-button>
+
+        <div v-if="isActiveRun" class="run-progress">
+          <div>
+            <span>研究进度</span>
+            <strong>
+              {{ completedNodeCount }} / {{ run.nodes.length || run.budget.max_nodes }}
+            </strong>
+          </div>
+          <el-progress
+            :percentage="nodeCompletionPercent"
+            :show-text="false"
+            :stroke-width="7"
+          />
         </div>
-        <el-button
-          v-else-if="canCancel"
-          type="danger"
-          plain
-          :loading="cancelling"
-          @click="cancelRun"
-        >
-          取消任务
-        </el-button>
       </section>
 
       <el-alert
@@ -184,6 +195,176 @@
         show-icon
         :closable="false"
       />
+
+      <el-alert
+        v-if="run.error"
+        :title="run.error"
+        type="error"
+        show-icon
+        :closable="false"
+      />
+
+      <ResearchReportPanel
+        :report="report"
+        :load-state="reportLoadState"
+        :error="reportError"
+        :unavailable-title="reportUnavailableTitle"
+        :unavailable-description="reportUnavailableDescription"
+        @retry="retryReport"
+      />
+
+      <ResearchProcessTimeline
+        :nodes="run.nodes"
+        :replan-decisions="run.replan_decisions"
+        :plan-history="run.plan_history"
+        :plan="run.plan"
+        :report-available="run.report_available"
+        :run-status="run.status"
+      />
+
+      <details class="page-card advanced-details">
+        <summary>
+          <span class="advanced-summary-copy">
+            <span class="eyebrow">技术信息 · 默认收起</span>
+            <strong>高级技术详情</strong>
+            <span>
+              Planner 与计划版本、节点依赖、Binding 校验、工具调用、LLM 用量以及 Worker 租约与恢复记录。
+            </span>
+          </span>
+          <span class="advanced-toggle" aria-hidden="true">展开查看</span>
+        </summary>
+
+        <div class="advanced-details-body">
+          <section class="advanced-meta">
+            <div>
+              <span>运行 ID</span>
+              <strong class="mono">{{ run.run_id }}</strong>
+            </div>
+            <div>
+              <span>原始运行状态</span>
+              <strong class="mono">{{ run.status }}</strong>
+            </div>
+            <div>
+              <span>计划来源</span>
+              <strong>{{ run.plan ? planSourceLabel(run.plan.generated_by) : "尚未生成" }}</strong>
+            </div>
+            <div>
+              <span>计划版本</span>
+              <strong>v{{ run.plan?.version || run.plan_version || 0 }}</strong>
+            </div>
+            <div>
+              <span>动态重规划</span>
+              <strong>
+                {{ run.replan_count }} / {{ run.budget.max_replans }} 次
+              </strong>
+            </div>
+            <div>
+              <span>节点调用</span>
+              <strong>
+                {{ run.usage.nodes }} / {{ run.budget.max_nodes }} 次
+              </strong>
+            </div>
+            <div>
+              <span>工具调用</span>
+              <strong>
+                {{ run.usage.tool_calls }} / {{ run.budget.max_tool_calls }} 次
+              </strong>
+            </div>
+            <div>
+              <span>LLM 调用</span>
+              <strong>
+                {{ run.usage.llm_calls }} / {{ run.budget.max_llm_calls }} 次
+              </strong>
+            </div>
+            <div>
+              <span>arXiv 请求</span>
+              <strong>
+                {{ run.usage.arxiv_requests }} / {{ run.budget.max_arxiv_requests }} 次
+              </strong>
+            </div>
+            <div>
+              <span>执行耗时</span>
+              <strong>
+                {{
+                  run.usage.elapsed_seconds === null
+                    ? "尚未记录"
+                    : `${run.usage.elapsed_seconds} 秒`
+                }}
+              </strong>
+            </div>
+            <div>
+              <span>Worker 租约</span>
+              <strong>{{ run.worker_state.lease_status }}</strong>
+            </div>
+            <div>
+              <span>Worker Generation</span>
+              <strong>{{ run.worker_state.lease_generation }}</strong>
+            </div>
+            <div>
+              <span>任务恢复</span>
+              <strong>{{ run.worker_state.resume_count }} 次</strong>
+            </div>
+            <div v-if="run.worker_state.heartbeat_at">
+              <span>最近心跳</span>
+              <strong>{{ formatDateTime(run.worker_state.heartbeat_at) }}</strong>
+            </div>
+            <div v-if="run.created_at">
+              <span>创建时间</span>
+              <strong>{{ formatDateTime(run.created_at) }}</strong>
+            </div>
+          </section>
+
+          <section
+            v-if="run.error || technicalNodeErrors.length"
+            class="technical-errors"
+          >
+            <strong>运行错误与原始错误码</strong>
+            <p v-if="run.error" class="technical-run-error">
+              {{ run.error }}
+            </p>
+            <article
+              v-for="error in technicalNodeErrors"
+              :key="`${error.nodeKey}-${error.code || error.category || 'error'}`"
+            >
+              <header>
+                <strong>
+                  {{ researchStepTitle(error.toolName) }}
+                  <span class="mono">{{ error.nodeKey }}</span>
+                </strong>
+                <el-tag
+                  size="small"
+                  type="danger"
+                  effect="plain"
+                >
+                  {{ error.code || "无错误码" }}
+                </el-tag>
+              </header>
+              <p>{{ error.message }}</p>
+              <small>
+                节点状态：{{ error.nodeStatus }}
+                · 错误分类：{{ error.category || "未记录" }}
+                <template v-if="error.retryable !== null">
+                  · 可重试：{{ error.retryable ? "是" : "否" }}
+                </template>
+              </small>
+            </article>
+          </section>
+
+          <section v-if="run.plan_estimate" class="plan-estimate">
+            <strong>Planner 预估</strong>
+            <span>{{ run.plan_estimate.node_count }} 节点</span>
+            <span>{{ run.plan_estimate.tool_call_estimate }} 次工具调用</span>
+            <span>{{ run.plan_estimate.arxiv_request_estimate }} 次 arXiv</span>
+            <span>{{ run.plan_estimate.llm_call_estimate }} 次工具内 LLM 调用</span>
+          </section>
+
+          <section
+            v-if="run.llm_diagnostics.length"
+            class="technical-diagnostics"
+          >
+            <strong>LLM 诊断记录</strong>
+            <pre>{{ JSON.stringify(run.llm_diagnostics, null, 2) }}</pre>
+          </section>
 
       <el-collapse v-if="run.plan_history.length" class="page-card plan-history">
         <el-collapse-item
@@ -268,14 +449,6 @@
           </article>
         </el-collapse-item>
       </el-collapse>
-
-      <el-alert
-        v-if="run.error"
-        :title="run.error"
-        type="error"
-        show-icon
-        :closable="false"
-      />
 
       <section class="grid">
         <div class="page-card panel">
@@ -479,29 +652,9 @@
         </el-table>
       </section>
 
-      <section v-if="report" class="page-card report">
-        <div class="panel-title">
-          <div>
-            <p class="eyebrow">FINAL ARTIFACT</p>
-            <h3>{{ report.report.report?.title }}</h3>
-          </div>
-          <el-tag type="success">{{ report.valid_source_count }} 条有效来源</el-tag>
         </div>
-        <p class="summary-text">{{ report.report.report?.executive_summary }}</p>
-        <article
-          v-for="section in report.report.report?.sections || []"
-          :key="section.heading"
-          class="report-section"
-        >
-          <h4>{{ section.heading }}</h4>
-          <p>{{ section.content }}</p>
-          <span class="mono">{{ section.citation_ids.join(", ") }}</span>
-        </article>
-        <div class="limitations">
-          <strong>局限</strong>
-          <p>{{ report.report.report?.limitations }}</p>
-        </div>
-      </section>
+      </details>
+
     </template>
 
     <el-dialog
@@ -766,6 +919,8 @@
 import { computed, onMounted, onUnmounted, ref } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { Cpu } from "@element-plus/icons-vue";
+import ResearchProcessTimeline from "@/components/research-agent/ResearchProcessTimeline.vue";
+import ResearchReportPanel from "@/components/research-agent/ResearchReportPanel.vue";
 import { ApiError } from "@/api/http";
 import {
   cancelResearchAgentRun,
@@ -790,6 +945,18 @@ import {
   planNodesToEditable,
   type EditablePlanNode,
 } from "@/utils/researchPlan";
+import {
+  countIncludedReportPapers,
+  loadResearchAgentReport,
+  type ResearchAgentReportLoadState,
+} from "@/utils/researchAgentReport";
+import {
+  researchRunStatusLabel,
+  researchRunStatusNotice,
+  researchRunStatusType,
+  researchStepTitle,
+  researchTechnicalNodeErrors,
+} from "@/utils/researchAgentPresentation";
 import { formatDateTime } from "@/utils/format";
 
 const defaultBudget: ResearchAgentBudget = {
@@ -817,6 +984,8 @@ interface PlanEditorForm {
 const goal = ref("");
 const run = ref<ResearchAgentRun | null>(null);
 const report = ref<ResearchAgentReport | null>(null);
+const reportLoadState = ref<ResearchAgentReportLoadState>("idle");
+const reportError = ref("");
 const creating = ref(false);
 const planCreating = ref(false);
 const cancelling = ref(false);
@@ -828,6 +997,7 @@ const planForm = ref<PlanEditorForm | null>(null);
 const toolCatalog = ref<ResearchAgentToolCatalogItem[]>([]);
 const error = ref("");
 let pollTimer: ReturnType<typeof setTimeout> | null = null;
+let reportLoadVersion = 0;
 
 const canCancel = computed(
   () => !!run.value && ["pending", "running"].includes(run.value.status),
@@ -863,6 +1033,71 @@ const externalEvidenceCount = computed(
 const invalidEvidenceCount = computed(
   () => run.value?.evidence.filter((item) => !item.is_valid).length ?? 0,
 );
+const reportUnavailableTitle = computed(() => {
+  if (
+    run.value
+    && ["draft", "pending", "running", "cancelling"].includes(run.value.status)
+  ) {
+    return "最终研究报告尚未生成";
+  }
+  return "本次运行没有可用的最终报告";
+});
+const reportUnavailableDescription = computed(() => {
+  if (
+    run.value
+    && ["draft", "pending", "running", "cancelling"].includes(run.value.status)
+  ) {
+    return "任务尚未完成最终收尾。运行结束后，只要后端存在持久化报告，此页面会自动加载并展示正文。";
+  }
+  return "后端运行详情明确返回 report_available=false。本次运行没有可展示的 final_report，这不是报告请求失败。";
+});
+const isActiveRun = computed(() =>
+  !!run.value
+  && ["pending", "running", "cancelling"].includes(run.value.status),
+);
+const currentRunStatusLabel = computed(() =>
+  run.value ? researchRunStatusLabel(run.value.status) : "状态未知",
+);
+const currentRunStatusType = computed(() =>
+  run.value ? researchRunStatusType(run.value.status) : "info",
+);
+const runStatusNotice = computed(() => {
+  if (!run.value) return null;
+  return researchRunStatusNotice({
+    status: run.value.status,
+    nodes: run.value.nodes,
+    reportAvailable: run.value.report_available,
+    reportGenerationMode: report.value?.report.generation_mode || null,
+    error: run.value.error,
+  });
+});
+const technicalNodeErrors = computed(() =>
+  researchTechnicalNodeErrors(run.value?.nodes ?? []),
+);
+const reportEvidenceCount = computed<number | null>(() =>
+  report.value ? report.value.valid_source_count : null,
+);
+const includedPaperCount = computed<number | null>(() => {
+  if (!report.value) return null;
+  const sources = report.value.report.sources;
+  if (!sources) return 0;
+  return countIncludedReportPapers(sources);
+});
+const reportGenerationStatusLabel = computed(() => {
+  if (reportLoadState.value === "loading") return "加载中";
+  if (reportLoadState.value === "error") return "加载失败";
+  if (reportLoadState.value === "loaded") {
+    return report.value?.report.generation_mode === "fallback"
+      ? "已生成降级报告"
+      : "已生成";
+  }
+  if (reportLoadState.value === "unavailable") {
+    return run.value && ["draft", "pending", "running", "cancelling"].includes(run.value.status)
+      ? "尚未生成"
+      : "无可用报告";
+  }
+  return run.value?.report_available ? "等待加载" : "尚未生成";
+});
 
 function statusLabel(status: string): string {
   return (
@@ -873,7 +1108,7 @@ function statusLabel(status: string): string {
       cancelling: "取消中",
       retry: "重试中",
       completed: "已完成",
-      completed_with_warnings: "完成（有警告）",
+      completed_with_warnings: "已完成",
       partial: "部分完成",
       failed: "失败",
       cancelled: "已取消",
@@ -988,20 +1223,57 @@ function syncRunRoute(runId: string) {
 }
 
 
+function resetReportState() {
+  reportLoadVersion += 1;
+  report.value = null;
+  reportLoadState.value = "idle";
+  reportError.value = "";
+}
+
+function describeReportLoadError(cause: unknown): string {
+  const message = cause instanceof ApiError
+    ? cause.message
+    : cause instanceof Error
+      ? cause.message
+      : "";
+  return message
+    ? `最终研究报告读取失败：${message}`
+    : "最终研究报告读取失败，请检查网络或后端服务后重试。";
+}
+
 async function loadReport(runId: string) {
-  try {
-    report.value = await fetchResearchAgentReport(runId);
-  } catch (cause) {
-    error.value = cause instanceof ApiError ? cause.message : "报告读取失败。";
-  }
+  const version = ++reportLoadVersion;
+  const currentRun = run.value;
+  await loadResearchAgentReport({
+    reportAvailable:
+      currentRun?.run_id === runId && currentRun.report_available === true,
+    fetchReport: () => fetchResearchAgentReport(runId),
+    formatError: describeReportLoadError,
+    onStateChange(snapshot) {
+      if (
+        version !== reportLoadVersion
+        || run.value?.run_id !== runId
+      ) {
+        return;
+      }
+      reportLoadState.value = snapshot.state;
+      report.value = snapshot.report;
+      reportError.value = snapshot.error;
+    },
+  });
+}
+
+async function retryReport() {
+  if (!run.value) return;
+  await loadReport(run.value.run_id);
 }
 
 async function poll(runId: string) {
   stopPolling();
   try {
     run.value = await fetchResearchAgentRun(runId);
+    await loadReport(runId);
     if (["completed", "completed_with_warnings", "partial"].includes(run.value.status)) {
-      if (run.value.report_available) await loadReport(runId);
       return;
     }
     if (["failed", "cancelled"].includes(run.value.status)) return;
@@ -1016,7 +1288,7 @@ async function createRunAutomatically() {
   if (goal.value.trim().length < 5 || creating.value) return;
   creating.value = true;
   error.value = "";
-  report.value = null;
+  resetReportState();
   stopPolling();
   try {
     run.value = await createResearchAgentRun(goal.value.trim(), defaultBudget);
@@ -1033,7 +1305,7 @@ async function createPlan() {
   if (goal.value.trim().length < 5 || planCreating.value) return;
   planCreating.value = true;
   error.value = "";
-  report.value = null;
+  resetReportState();
   stopPolling();
   try {
     run.value = await createResearchAgentPlan(goal.value.trim(), defaultBudget);
@@ -1049,13 +1321,13 @@ async function createPlan() {
 async function loadExistingRun(runId: string) {
   error.value = "";
   stopPolling();
+  resetReportState();
   try {
     run.value = await fetchResearchAgentRun(runId);
     syncRunRoute(run.value.run_id);
     goal.value = run.value.goal;
-    if (run.value.status === "completed") {
-      await loadReport(runId);
-    } else if (["pending", "running", "cancelling"].includes(run.value.status)) {
+    await loadReport(runId);
+    if (["pending", "running", "cancelling"].includes(run.value.status)) {
       await poll(runId);
     }
   } catch (cause) {
@@ -1171,6 +1443,7 @@ async function cancelRun() {
   try {
     run.value = await cancelResearchAgentRun(run.value.run_id);
     stopPolling();
+    await loadReport(run.value.run_id);
   } catch (cause) {
     error.value = cause instanceof ApiError ? cause.message : "取消任务失败。";
   } finally {
@@ -1209,16 +1482,12 @@ onUnmounted(stopPolling);
   gap: 18px;
 }
 
-.hero,
 .goal-card,
-.overview,
-.panel,
-.report {
+.research-overview,
+.panel {
   padding: 22px;
 }
 
-.hero,
-.overview,
 .panel-title {
   display: flex;
   justify-content: space-between;
@@ -1226,10 +1495,25 @@ onUnmounted(stopPolling);
   align-items: flex-start;
 }
 
-.hero h2,
 .panel-title h3,
-.report h3 {
+.research-overview h2 {
   margin: 0 0 8px;
+}
+
+.workspace-intro {
+  max-width: 860px;
+  padding: 6px 2px 0;
+}
+
+.workspace-intro h2 {
+  margin: 0 0 8px;
+  font-size: clamp(26px, 3vw, 38px);
+  letter-spacing: -0.03em;
+}
+
+.workspace-intro p:last-child {
+  max-width: 760px;
+  line-height: 1.75;
 }
 
 .eyebrow {
@@ -1259,6 +1543,13 @@ onUnmounted(stopPolling);
 
 .goal-heading p {
   margin: 0;
+}
+
+.budget-note {
+  max-width: 700px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.55;
 }
 
 .agent-empty {
@@ -1362,6 +1653,282 @@ onUnmounted(stopPolling);
 .overview-main {
   flex: 1;
   min-width: 0;
+}
+
+.research-overview {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.research-overview h2 {
+  font-size: clamp(22px, 2.5vw, 32px);
+  line-height: 1.25;
+}
+
+.overview-actions {
+  margin-top: 14px;
+}
+
+.run-status-explanation {
+  margin-top: 12px;
+  padding: 11px 13px;
+  border: 1px solid var(--color-border-subtle);
+  border-radius: 10px;
+  background: var(--color-bg-subtle);
+}
+
+.run-status-explanation.warning {
+  border-color: color-mix(
+    in srgb,
+    var(--color-warning) 28%,
+    var(--color-border-subtle)
+  );
+  background: color-mix(
+    in srgb,
+    var(--color-warning-soft) 62%,
+    var(--color-surface)
+  );
+}
+
+.run-status-explanation.danger {
+  border-color: color-mix(
+    in srgb,
+    var(--color-danger) 28%,
+    var(--color-border-subtle)
+  );
+  background: color-mix(
+    in srgb,
+    var(--color-danger-soft) 62%,
+    var(--color-surface)
+  );
+}
+
+.run-status-explanation strong {
+  display: block;
+  color: var(--color-text-primary);
+  font-size: 13px;
+}
+
+.run-status-explanation p {
+  margin: 4px 0 0;
+  color: var(--color-text-secondary);
+  font-size: 13px;
+  line-height: 1.65;
+}
+
+.research-stats {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.research-stats article {
+  display: flex;
+  min-height: 112px;
+  padding: 14px;
+  border: 1px solid var(--color-border-subtle);
+  border-radius: 12px;
+  background: var(--color-bg-subtle);
+  flex-direction: column;
+  gap: 5px;
+}
+
+.research-stats span {
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.research-stats strong {
+  color: var(--color-text-primary);
+  font-size: 21px;
+  line-height: 1.25;
+}
+
+.research-stats small {
+  margin-top: auto;
+  color: var(--color-text-tertiary);
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+.advanced-details {
+  padding: 0;
+}
+
+.advanced-details > summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 20px;
+  padding: 20px 22px;
+  cursor: pointer;
+  list-style: none;
+}
+
+.advanced-details > summary::-webkit-details-marker {
+  display: none;
+}
+
+.advanced-details > summary strong,
+.advanced-details > summary span {
+  display: block;
+}
+
+.advanced-summary-copy {
+  min-width: 0;
+}
+
+.advanced-summary-copy .eyebrow {
+  margin-bottom: 5px;
+}
+
+.advanced-summary-copy > span:last-child {
+  margin-top: 4px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.advanced-toggle {
+  flex: 0 0 auto;
+  color: var(--color-primary);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.advanced-details[open] .advanced-toggle {
+  font-size: 0;
+}
+
+.advanced-details[open] .advanced-toggle::after {
+  font-size: 12px;
+  content: "收起";
+}
+
+.advanced-details-body {
+  display: flex;
+  padding: 0 22px 22px;
+  border-top: 1px solid var(--line);
+  flex-direction: column;
+  gap: 16px;
+}
+
+.advanced-details-body > *:first-child {
+  margin-top: 18px;
+}
+
+.advanced-meta {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.advanced-meta > div {
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--color-border-subtle);
+  border-radius: 10px;
+  background: var(--color-bg-subtle);
+}
+
+.advanced-meta span,
+.advanced-meta strong {
+  display: block;
+}
+
+.advanced-meta span {
+  margin-bottom: 4px;
+  color: var(--muted);
+  font-size: 10px;
+}
+
+.advanced-meta strong {
+  overflow-wrap: anywhere;
+  font-size: 12px;
+}
+
+.technical-diagnostics {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.technical-diagnostics pre {
+  max-height: 320px;
+  overflow: auto;
+  padding: 12px;
+  border-radius: 10px;
+  background: var(--color-bg-subtle);
+  font-size: 11px;
+  white-space: pre-wrap;
+}
+
+.technical-errors {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 14px;
+  border: 1px solid color-mix(
+    in srgb,
+    var(--color-danger) 24%,
+    var(--color-border-subtle)
+  );
+  border-radius: 10px;
+  background: var(--color-danger-soft);
+}
+
+.technical-errors > strong {
+  font-size: 13px;
+}
+
+.technical-run-error {
+  margin: 0;
+  color: var(--color-text-primary);
+  font-size: 12px;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+
+.technical-errors article {
+  padding-top: 10px;
+  border-top: 1px solid color-mix(
+    in srgb,
+    var(--color-danger) 18%,
+    transparent
+  );
+}
+
+.technical-errors article header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.technical-errors article header strong {
+  min-width: 0;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.technical-errors article header strong span {
+  color: var(--color-text-secondary);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.technical-errors article p {
+  margin: 6px 0 4px;
+  font-size: 12px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+.technical-errors article small {
+  color: var(--color-text-secondary);
+  font-size: 11px;
 }
 
 .run-progress {
@@ -1785,30 +2352,6 @@ onUnmounted(stopPolling);
   word-break: break-word;
 }
 
-.report {
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-}
-
-.summary-text {
-  padding: 14px;
-  border-left: 4px solid var(--accent-2);
-  background: var(--color-accent-soft);
-  line-height: 1.7;
-}
-
-.report-section {
-  padding-top: 12px;
-  border-top: 1px solid var(--line);
-}
-
-.limitations {
-  padding: 14px;
-  border-radius: 12px;
-  background: var(--color-bg-subtle);
-}
-
 @media (max-width: 980px) {
   .grid {
     grid-template-columns: 1fr;
@@ -1819,6 +2362,11 @@ onUnmounted(stopPolling);
     flex-direction: column;
   }
 
+  .research-stats,
+  .advanced-meta {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
   .budget-editor > div,
   .node-editor-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1826,13 +2374,18 @@ onUnmounted(stopPolling);
 }
 
 @media (max-width: 720px) {
-  .hero,
   .goal-heading,
   .goal-actions,
   .overview,
+  .advanced-details > summary,
   .panel-title {
     align-items: flex-start;
     flex-direction: column;
+  }
+
+  .research-stats,
+  .advanced-meta {
+    grid-template-columns: 1fr;
   }
 
   .metrics {

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+import logging
 from typing import Any, Callable, Literal, TypeVar
 
 from pydantic import BaseModel, ValidationError
@@ -28,6 +29,8 @@ from app.schemas.research_agent import (
     SearchArxivOutput,
     SearchLocalPapersInput,
     SearchLocalPapersOutput,
+    SinglePaperAnalysisInput,
+    SinglePaperAnalysisOutput,
     SourceCandidate,
     StandardToolOutput,
     VerifiableReferencesInput,
@@ -47,11 +50,18 @@ from app.services.knowledge_graph_service import (
 )
 from app.services.literature_review_service import generate_literature_review
 from app.services.paper_service import get_paper, list_papers
-from app.services.retrieval_service import search_chunks_hybrid
+from app.services.retrieval_service import (
+    search_chunks_hybrid,
+    select_diverse_paper_results,
+)
+from app.services.single_paper_analysis_service import (
+    generate_single_paper_analysis,
+)
 
 
 InputT = TypeVar("InputT", bound=BaseModel)
 OutputT = TypeVar("OutputT", bound=BaseModel)
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -61,6 +71,8 @@ class ToolContext:
     node_id: str
     cancel_check: Callable[[], bool]
     consume_llm_call: Callable[[], None] | None = None
+    llm_client: Any | None = None
+    llm_model_name: str | None = None
 
 
 @dataclass(frozen=True)
@@ -195,7 +207,6 @@ class ToolRegistry:
                 in {
                     "ARXIV_TIMEOUT",
                     "ARXIV_NETWORK_ERROR",
-                    "ARXIV_RATE_LIMITED",
                     "ARXIV_UPSTREAM_ERROR",
                     "REVIEW_TIMEOUT",
                 },
@@ -256,6 +267,12 @@ def _local_source(
     title: str | None,
     excerpt: str,
     content_hash: str | None = None,
+    evidence_purpose: Literal[
+        "claim_evidence",
+        "reference_metadata",
+        "graph_structure",
+        "navigation_aid",
+    ] = "navigation_aid",
 ) -> SourceCandidate:
     return SourceCandidate(
         source_type="local_full_text",
@@ -265,6 +282,9 @@ def _local_source(
         title=title,
         content_hash=content_hash,
         excerpt=excerpt,
+        relevance_status="unassessed",
+        evidence_purpose=evidence_purpose,
+        report_eligible=False,
     )
 
 
@@ -275,6 +295,9 @@ def _external_source(item: dict[str, Any]) -> SourceCandidate:
         title=str(item.get("title") or ""),
         excerpt=str(item.get("summary") or ""),
         source_url=item.get("abs_url"),
+        relevance_status="unassessed",
+        evidence_purpose="claim_evidence",
+        report_eligible=False,
     )
 
 
@@ -315,6 +338,12 @@ def _search_local_papers(
     validated: BaseModel,
 ) -> BaseModel:
     params = SearchLocalPapersInput.model_validate(validated)
+    logger.info(
+        "[Agent local retrieval] query=%r paper_ids=%s limit=%s",
+        params.query,
+        params.paper_ids,
+        params.limit,
+    )
     if not params.paper_ids:
         results = search_chunks_hybrid(
             db=context.db,
@@ -323,7 +352,7 @@ def _search_local_papers(
             paper_id=None,
         )
     else:
-        grouped: list[list[dict[str, Any]]] = []
+        paper_results: dict[int, list[dict[str, Any]]] = {}
         for paper_id in params.paper_ids:
             if context.cancel_check():
                 raise ToolExecutionError(
@@ -337,28 +366,18 @@ def _search_local_papers(
                 limit=params.limit,
                 paper_id=paper_id,
             )
-            grouped.append(
-                [
-                    item
-                    for item in items
-                    if int(item.get("paper_id", -1)) == paper_id
-                ]
-            )
+            scoped_results = [
+                item
+                for item in items
+                if int(item.get("paper_id", -1)) == paper_id
+            ]
+            if scoped_results:
+                paper_results[paper_id] = scoped_results
 
-        results: list[dict[str, Any]] = []
-        positions = [0] * len(grouped)
-        while len(results) < params.limit:
-            added = False
-            for index, items in enumerate(grouped):
-                if positions[index] >= len(items):
-                    continue
-                results.append(items[positions[index]])
-                positions[index] += 1
-                added = True
-                if len(results) >= params.limit:
-                    break
-            if not added:
-                break
+        results = select_diverse_paper_results(
+            paper_results=paper_results,
+            limit=params.limit,
+        )
 
     sources = [
         _local_source(
@@ -367,6 +386,7 @@ def _search_local_papers(
             chunk_id=int(item["chunk_id"]),
             title=item.get("paper_title"),
             excerpt=str(item.get("text") or ""),
+            evidence_purpose="claim_evidence",
         )
         for item in results
     ]
@@ -431,6 +451,7 @@ def _compare_papers(
                 chunk_id=key[1],
                 title=item.get("title"),
                 excerpt=str(item.get("evidence") or ""),
+                evidence_purpose="claim_evidence",
             )
         )
     return ComparePapersOutput(
@@ -446,6 +467,40 @@ def _compare_papers(
         sources=sources,
         result_count=len(sources),
         llm_diagnostics=payload.get("llm_diagnostics", []),
+    )
+
+
+def _analyze_paper_evidence(
+    context: ToolContext,
+    validated: BaseModel,
+) -> BaseModel:
+    params = SinglePaperAnalysisInput.model_validate(validated)
+    payload = generate_single_paper_analysis(
+        context.db,
+        paper_id=params.paper_id,
+        topic=params.topic,
+        focus_query=params.focus_query,
+        research_question=params.research_question,
+        include_future_work=params.include_future_work,
+        evidence_chunk_ids=params.evidence_chunk_ids,
+        client=context.llm_client,
+        model_name=context.llm_model_name,
+        consume_llm_call=(
+            context.consume_llm_call
+            if context.llm_client is not None
+            else None
+        ),
+    )
+    return SinglePaperAnalysisOutput(
+        topic=payload["topic"],
+        paper_id=payload["paper_id"],
+        selected_paper_ids=payload["selected_paper_ids"],
+        analysis=payload["analysis"],
+        source="traceable_single_paper_analysis",
+        sources=payload["sources"],
+        result_count=payload["result_count"],
+        analysis_mode=payload["analysis_mode"],
+        llm_diagnostics=payload["llm_diagnostics"],
     )
 
 
@@ -491,6 +546,7 @@ def _knowledge_sources(
                 chunk_id=key[1],
                 title=edge.get("paper_title"),
                 excerpt=evidence,
+                evidence_purpose="graph_structure",
             )
         )
     return sources
@@ -604,6 +660,7 @@ def _generate_outline(
             chunk_id=int(item["chunk_id"]),
             title=item.get("title"),
             excerpt=str(item.get("excerpt") or ""),
+            evidence_purpose="navigation_aid",
         )
         for item in payload.get("evidence_sources", [])
     ]
@@ -631,6 +688,7 @@ def _get_references(
             chunk_id=int(item["evidence"]["chunk_id"]),
             title=item.get("title"),
             excerpt=str(item["evidence"].get("excerpt") or ""),
+            evidence_purpose="reference_metadata",
         )
         for item in payload.get("references", [])
         if item.get("verified_local") and item.get("evidence")
@@ -869,7 +927,10 @@ TOOL_REGISTRY.register(
 TOOL_REGISTRY.register(
     ToolSpec(
         name="compare_papers",
-        description="调用现有多文证据综述服务比较 2 至 5 篇本地论文。",
+        description=(
+            "调用现有多文证据综述服务比较 2 至 5 篇已确认直接相关的"
+            "本地论文；综述校验失败时由执行器切换到单篇证据分析。"
+        ),
         input_schema=ComparePapersInput,
         output_schema=ComparePapersOutput,
         side_effect="read_only",
@@ -879,6 +940,25 @@ TOOL_REGISTRY.register(
         cost_class="llm",
         handler=_compare_papers,
         llm_calls_per_execution=2,
+        dynamic_llm_calls=True,
+    )
+)
+TOOL_REGISTRY.register(
+    ToolSpec(
+        name="analyze_paper_evidence",
+        description=(
+            "对一篇真实本地论文生成可追溯单篇分析；有模型时严格校验"
+            "引用，模型不可用或引用失败时退化为原文证据摘录。"
+        ),
+        input_schema=SinglePaperAnalysisInput,
+        output_schema=SinglePaperAnalysisOutput,
+        side_effect="read_only",
+        timeout=75.0,
+        max_attempts=1,
+        max_calls_per_run=2,
+        cost_class="llm",
+        handler=_analyze_paper_evidence,
+        llm_calls_per_execution=0,
         dynamic_llm_calls=True,
     )
 )

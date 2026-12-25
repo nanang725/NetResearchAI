@@ -11,6 +11,8 @@ from app.services.chat_context_service import (
     build_conversation_context,
     build_retrieval_query,
     classify_intent,
+    extract_paper_evidence_question,
+    is_mixed_knowledge_query,
     is_history_dependent,
     resolve_knowledge_source,
     _extract_topic_anchor,
@@ -151,6 +153,28 @@ def test_rewrite_uses_only_the_latest_exchange_and_keeps_standalone_queries():
     [
         ("请比较这两篇论文的方法和差异", "comparative_analysis"),
         ("两篇论文有什么不同？", "comparative_analysis"),
+        (
+            "请比较本地论文库中相关研究在技术方法和实验评价方面的差异，"
+            "并指出各自的局限。",
+            "comparative_analysis",
+        ),
+        (
+            "比较本地论文库中相关研究的方法差异",
+            "comparative_analysis",
+        ),
+        (
+            "比较本地 TCP 拥塞控制论文的研究方法",
+            "comparative_analysis",
+        ),
+        (
+            "论文库中的多篇研究各自的方法和局限是什么？",
+            "comparative_analysis",
+        ),
+        (
+            "分析 Attention Is All You Need 内部不同注意力机制的区别",
+            "paper_qa",
+        ),
+        ("比较 TCP 和 UDP 的差异", "paper_qa"),
         ("请用通俗语言解释这个技术", "simple_explanation"),
         ("这两篇论文的研究内容分别是什么？", "paper_qa"),
         ("论文使用了简单模型，并报告了实验结果。", "paper_qa"),
@@ -332,6 +356,47 @@ def test_explicit_general_knowledge_phrase_switches_source():
             [],
         )
         == "paper_evidence"
+    )
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "什么是 TCP 拥塞控制？",
+        "Transformer 的核心机制是什么？",
+        "解释一下什么是 RAG。",
+        "TCP 拥塞控制有哪些方法？",
+        "为什么 TCP 建立连接需要三次握手？",
+    ],
+)
+def test_clear_concept_question_uses_general_knowledge(query):
+    assert resolve_knowledge_source(query, []) == "generic_knowledge"
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "这篇论文的实验结果是什么？",
+        "请解释论文报告的准确率指标。",
+        "作者列出的实验数据是什么？",
+        "请说明这篇论文的研究方法。",
+    ],
+)
+def test_paper_fact_question_keeps_paper_evidence_requirement(query):
+    assert resolve_knowledge_source(query, []) == "paper_evidence"
+
+
+def test_mixed_knowledge_question_splits_concept_from_paper_clause():
+    query = (
+        "请解释什么是 TCP 拥塞控制，"
+        "并总结本地论文中的研究情况。"
+    )
+
+    assert resolve_knowledge_source(query, []) == "paper_evidence"
+    assert is_mixed_knowledge_query(query, []) is True
+    assert (
+        extract_paper_evidence_question(query)
+        == "总结本地论文中的研究情况"
     )
 
 
@@ -628,6 +693,13 @@ def test_agent_chat_openapi_documents_responses_without_changing_request_contrac
         {"type": "integer"},
         {"type": "null"},
     ]
+    assert parameters["answer_mode"]["in"] == "query"
+    assert parameters["answer_mode"]["required"] is False
+    assert parameters["answer_mode"]["schema"]["enum"] == [
+        "auto",
+        "general_knowledge",
+    ]
+    assert parameters["answer_mode"]["schema"]["default"] == "auto"
 
     assert operation["requestBody"].get("required", False) is False
     history_schema = operation["requestBody"]["content"]["application/json"]["schema"]

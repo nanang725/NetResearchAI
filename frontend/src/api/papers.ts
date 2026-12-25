@@ -142,16 +142,21 @@ export interface ChatHistoryMessage {
   content: string
 }
 
+export type AnswerMode = 'auto' | 'general_knowledge'
+
 export async function chatWithAgent(
   query: string,
   paperId?: number,
   history?: ChatHistoryMessage[],
+  answerMode: AnswerMode = 'auto',
 ) {
   const { data } = await http.post('/papers/agent/chat', history ?? null, {
     params: { 
       query,
-      paper_id: paperId // 如果是 undefined 就不会传这个参数
-    }
+      paper_id: paperId, // 如果是 undefined 就不会传这个参数
+      answer_mode: answerMode,
+    },
+    timeout: 90_000
   });
   return data;
 }

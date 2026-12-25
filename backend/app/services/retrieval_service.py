@@ -10,7 +10,7 @@ NetResearch AI - 混合检索服务
 5. RRF 排名融合
 6. 单篇论文和全库检索
 7. 全库逐篇召回，避免单篇论文垄断
-8. 按论文轮流选择证据
+8. 按全局 RRF 排序选择证据
 9. 论文级参考文献区域识别
 10. 保留正文中的正常引用
 11. 过滤作者简介、版权声明和题录页
@@ -19,16 +19,22 @@ NetResearch AI - 混合检索服务
 14. 返回统一论文证据结构
 """
 
+import hashlib
 import logging
 import re
 from collections import defaultdict
-from typing import Any
+from dataclasses import dataclass
+from typing import Any, Sequence
 
 import jieba
 from rank_bm25 import BM25Okapi
 from sqlalchemy.orm import Session
 
-from app.models.paper import Paper, PaperChunk
+from app.models.paper import Paper, PaperChunk, PaperPage
+from app.services.chat_context_service import (
+    has_multiple_paper_scope,
+    is_cross_paper_comparison_query,
+)
 from app.services.embedding_service import search_similar_chunks
 
 logger = logging.getLogger(__name__)
@@ -44,6 +50,116 @@ DEFAULT_CANDIDATE_MULTIPLIER = 4
 MIN_CANDIDATE_LIMIT = 10
 
 FILTER_CANDIDATE_MULTIPLIER = 3
+
+COMPARISON_RESULTS_PER_SUBQUERY = 5
+MAX_COMPARISON_CANDIDATES = 12
+MAX_COMPARISON_SUBQUERIES = 3
+MAX_SINGLE_PAPER_DIMENSION_CANDIDATES = 20
+MAX_SINGLE_PAPER_DIMENSION_SUBQUERIES = 5
+COMPARISON_DIMENSIONS = (
+    (
+        "研究方法",
+        "研究方法 方法 算法 模型 框架 技术路线 method methodology "
+        "algorithm model framework approach",
+    ),
+    (
+        "实验设置",
+        "实验设置 实验设计 数据集 测试环境 实验参数 配置 "
+        "experimental setup experimental design dataset test environment "
+        "parameters configuration",
+    ),
+    (
+        "评估方式",
+        "评估方式 对比基线 评价指标 实验结果 消融实验 evaluation baseline "
+        "metric experimental result ablation study",
+    ),
+)
+
+SINGLE_PAPER_RETRIEVAL_DIMENSIONS = (
+    (
+        "研究方法",
+        "研究方法 方法 算法 技术路线 框架 method methodology algorithm "
+        "framework approach",
+        (
+            "研究方法",
+            "技术路线",
+            "算法",
+            "方法",
+            "method",
+            "methodology",
+            "algorithm",
+        ),
+    ),
+    (
+        "模型架构",
+        "模型架构 网络架构 系统架构 层次结构 模块结构 architecture "
+        "model architecture network structure layers modules",
+        (
+            "模型架构",
+            "网络架构",
+            "系统架构",
+            "架构",
+            "结构",
+            "模块",
+            "architecture",
+            "structure",
+            "layer",
+            "module",
+        ),
+    ),
+    (
+        "核心机制",
+        "核心机制 关键机制 工作原理 核心设计 注意力机制 mechanism "
+        "key mechanism core idea attention design principle",
+        (
+            "核心机制",
+            "关键机制",
+            "机制",
+            "原理",
+            "核心设计",
+            "mechanism",
+            "principle",
+        ),
+    ),
+    (
+        "实验设置",
+        "实验设置 实验设计 实验 数据集 测试环境 实验参数 训练配置 "
+        "experimental setup experimental design experiment dataset test "
+        "environment parameters training configuration",
+        (
+            "实验设置",
+            "实验设计",
+            "数据集",
+            "测试环境",
+            "实验参数",
+            "实验",
+            "experimental setup",
+            "experimental design",
+            "experiment",
+            "dataset",
+            "environment",
+        ),
+    ),
+    (
+        "评估指标",
+        "评估指标 评价指标 评估方式 结果指标 对比基线 消融实验 metric "
+        "metrics evaluation baseline result ablation",
+        (
+            "评估方式",
+            "评价指标",
+            "评估指标",
+            "指标",
+            "性能指标",
+            "实验结果",
+            "对比基线",
+            "消融实验",
+            "evaluation",
+            "baseline",
+            "metric",
+            "ablation",
+        ),
+    ),
+)
 
 
 # ============================================================
@@ -780,26 +896,31 @@ def tokenize(text: str) -> list[str]:
     )
 
     for segment in chinese_segments:
+        segment_words: list[str] = []
         for word in jieba.cut(segment):
             word = word.strip()
 
             if len(word) >= 2:
-                tokens.append(word)
+                segment_words.append(word)
+
+        tokens.extend(segment_words)
+        segmented_tokens = set(segment_words)
 
         if len(segment) >= 2:
             for index in range(len(segment) - 1):
-                tokens.append(
-                    segment[index:index + 2]
-                )
+                bigram = segment[index:index + 2]
+                # 保留相邻双字覆盖，但避免与同位 jieba 分词重复计数。
+                if bigram not in segmented_tokens:
+                    tokens.append(bigram)
 
         if len(segment) == 1:
             tokens.append(segment)
 
-    return list(dict.fromkeys(
+    return [
         token
         for token in tokens
         if token.strip()
-    ))
+    ]
 
 
 # ============================================================
@@ -949,11 +1070,41 @@ def search_chunks_bm25(
 # 十二、RRF 排名融合
 # ============================================================
 
+def _optional_numeric_score(value: Any) -> float:
+    if value is None:
+        return float("-inf")
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return float("-inf")
+
+
+def _ranked_result_sort_key(
+    item: dict[str, Any],
+    *,
+    prefer_absolute_scores: bool,
+) -> tuple[Any, ...]:
+    rrf_score = float(item.get("retrieval_score") or 0.0)
+    if not prefer_absolute_scores:
+        return (rrf_score,)
+
+    text_digest = hashlib.sha256(
+        str(item.get("text") or "").encode("utf-8")
+    ).digest()
+    return (
+        rrf_score,
+        _optional_numeric_score(item.get("vector_score")),
+        _optional_numeric_score(item.get("bm25_score")),
+        text_digest,
+    )
+
+
 def reciprocal_rank_fusion(
     bm25_results: list[dict[str, Any]],
     vector_results: list[dict[str, Any]],
     limit: int = 5,
     k: int = RRF_K,
+    prefer_absolute_scores: bool = False,
 ) -> list[dict[str, Any]]:
 
     if limit <= 0:
@@ -1015,7 +1166,10 @@ def reciprocal_rank_fusion(
 
     ranked_results = sorted(
         merged.values(),
-        key=lambda item: item["rrf_score"],
+        key=lambda item: _ranked_result_sort_key(
+            item,
+            prefer_absolute_scores=prefer_absolute_scores,
+        ),
         reverse=True,
     )
 
@@ -1063,6 +1217,7 @@ def select_diverse_paper_results(
     paper_results: dict[int, list[dict[str, Any]]],
     limit: int,
 ) -> list[dict[str, Any]]:
+    """Select globally ranked evidence while tolerating per-paper imbalance."""
 
     if limit <= 0 or not paper_results:
         return []
@@ -1076,29 +1231,38 @@ def select_diverse_paper_results(
     if not valid_groups:
         return []
 
-    ordered_papers = sorted(
-        valid_groups.items(),
-        key=lambda item: item[1][0]["retrieval_score"],
+    unique_candidates: dict[int, dict[str, Any]] = {}
+
+    for results in valid_groups.values():
+        for item in results:
+            chunk_id = item.get("chunk_id")
+
+            if chunk_id is None:
+                continue
+
+            try:
+                chunk_id = int(chunk_id)
+            except (TypeError, ValueError):
+                continue
+
+            candidate = {
+                **item,
+                "chunk_id": chunk_id,
+            }
+            existing = unique_candidates.get(chunk_id)
+
+            if (
+                existing is None
+                or float(candidate.get("retrieval_score") or 0.0)
+                > float(existing.get("retrieval_score") or 0.0)
+            ):
+                unique_candidates[chunk_id] = candidate
+
+    selected = sorted(
+        unique_candidates.values(),
+        key=lambda item: float(item.get("retrieval_score") or 0.0),
         reverse=True,
-    )
-
-    selected: list[dict[str, Any]] = []
-
-    max_depth = max(
-        len(results)
-        for _, results in ordered_papers
-    )
-
-    for depth in range(max_depth):
-        for paper_id, results in ordered_papers:
-            if len(selected) >= limit:
-                break
-
-            if depth < len(results):
-                selected.append(results[depth])
-
-        if len(selected) >= limit:
-            break
+    )[:limit]
 
     paper_distribution: dict[int, int] = defaultdict(int)
 
@@ -1115,8 +1279,1044 @@ def select_diverse_paper_results(
     return selected
 
 
+def select_diverse_ranked_results(
+    results: list[dict[str, Any]],
+    limit: int,
+    *,
+    max_per_paper: int = 2,
+) -> list[dict[str, Any]]:
+    """Keep global order while preferring distinct papers and a per-paper cap."""
+    if limit <= 0 or max_per_paper <= 0 or not results:
+        return []
+
+    unique_candidates: dict[int, dict[str, Any]] = {}
+    for item in results:
+        chunk_id = item.get("chunk_id")
+        if chunk_id is None:
+            continue
+        try:
+            chunk_id = int(chunk_id)
+        except (TypeError, ValueError):
+            continue
+
+        candidate = {**item, "chunk_id": chunk_id}
+        existing = unique_candidates.get(chunk_id)
+        if (
+            existing is None
+            or _ranked_result_sort_key(
+                candidate,
+                prefer_absolute_scores=True,
+            )
+            > _ranked_result_sort_key(
+                existing,
+                prefer_absolute_scores=True,
+            )
+        ):
+            unique_candidates[chunk_id] = candidate
+
+    ordered = sorted(
+        unique_candidates.values(),
+        key=lambda item: _ranked_result_sort_key(
+            item,
+            prefer_absolute_scores=True,
+        ),
+        reverse=True,
+    )
+
+    selected: list[dict[str, Any]] = []
+    deferred: list[dict[str, Any]] = []
+    selected_per_paper: dict[Any, int] = defaultdict(int)
+
+    # First pass takes one result from each paper. Only after every candidate
+    # paper has representation do additional chunks fill unused slots.
+    for item in ordered:
+        paper_key = item.get("paper_id")
+        if paper_key is None:
+            paper_key = f"chunk:{item['chunk_id']}"
+        if selected_per_paper[paper_key] == 0:
+            selected.append(item)
+            selected_per_paper[paper_key] += 1
+            if len(selected) >= limit:
+                return selected
+        else:
+            deferred.append(item)
+
+    for item in deferred:
+        if len(selected) >= limit:
+            break
+        paper_key = item.get("paper_id")
+        if paper_key is None:
+            paper_key = f"chunk:{item['chunk_id']}"
+        if selected_per_paper[paper_key] >= max_per_paper:
+            continue
+        selected.append(item)
+        selected_per_paper[paper_key] += 1
+
+    return selected
+
+
+def build_cross_paper_comparison_subqueries(
+    query: str,
+    *,
+    selected_paper_count: int = 0,
+    intent: str | None = None,
+) -> list[dict[str, str]]:
+    """Build a bounded set of dimension queries for explicit paper comparisons."""
+    normalized = "".join((query or "").split()).casefold()
+    has_comparison_intent = (
+        intent == "comparative_analysis"
+        or is_cross_paper_comparison_query(query)
+        or any(
+            marker in normalized
+            for marker in (
+                "比较",
+                "对比",
+                "异同",
+                "差异",
+                "区别",
+                "横向",
+                "compare",
+                "comparison",
+            )
+        )
+    )
+    has_multiple_papers = (
+        selected_paper_count >= 2
+        or has_multiple_paper_scope(query)
+    )
+    if not has_comparison_intent or not has_multiple_papers:
+        return []
+
+    base_query = " ".join((query or "").split())
+    return [
+        {
+            "dimension": dimension,
+            "query": f"{base_query} {terms}".strip(),
+        }
+        for dimension, terms in COMPARISON_DIMENSIONS[:MAX_COMPARISON_SUBQUERIES]
+    ]
+
+
+def build_single_paper_dimension_subqueries(
+    query: str,
+    *,
+    paper_title: str = "",
+) -> list[dict[str, str]]:
+    """Build bounded subqueries when one paper question spans dimensions."""
+    normalized = " ".join((query or "").split()).casefold()
+    if not normalized:
+        return []
+
+    matched_dimensions = [
+        (dimension, dimension_terms, markers)
+        for dimension, dimension_terms, markers
+        in SINGLE_PAPER_RETRIEVAL_DIMENSIONS
+        if any(marker in normalized for marker in markers)
+    ]
+    if len({dimension for dimension, _, _ in matched_dimensions}) < 2:
+        return []
+
+    topic_hint = " ".join((query or "").split())
+    for _, _, markers in SINGLE_PAPER_RETRIEVAL_DIMENSIONS:
+        for marker in sorted(markers, key=len, reverse=True):
+            topic_hint = re.sub(
+                re.escape(marker),
+                " ",
+                topic_hint,
+                flags=re.IGNORECASE,
+            )
+    topic_hint = re.sub(
+        r"(?:请|帮我)?(?:介绍|说明|总结|分析|说明一下|介绍一下|总结一下)"
+        r"(?:一下)?",
+        " ",
+        topic_hint,
+    )
+    topic_tokens = [
+        token
+        for token in re.split(
+            r"[\s,，、；;。.!?！？:：和及与的]+",
+            topic_hint,
+        )
+        if token and token not in {"这篇论文", "该论文", "本文", "论文", "内容"}
+    ]
+    context_hint = " ".join(topic_tokens).strip()
+    title_context = " ".join((paper_title or "").split())
+    if (
+        title_context
+        and title_context.casefold() not in context_hint.casefold()
+    ):
+        context_hint = f"{title_context} {context_hint}".strip()
+    if not context_hint:
+        context_hint = " ".join((query or "").split())
+    return [
+        {
+            "dimension": dimension,
+            "query": (
+                f"{context_hint} {dimension} {dimension_terms}"
+            ).strip(),
+        }
+        for dimension, dimension_terms, _ in matched_dimensions[
+            :MAX_SINGLE_PAPER_DIMENSION_SUBQUERIES
+        ]
+    ]
+
+
+def fuse_comparison_results(
+    dimension_results: list[tuple[str, list[dict[str, Any]]]],
+    *,
+    limit: int = MAX_COMPARISON_CANDIDATES,
+    max_per_paper: int = 2,
+) -> list[dict[str, Any]]:
+    """Fuse per-dimension retrievals without losing source metadata."""
+    if limit <= 0 or not dimension_results:
+        return []
+
+    merged: dict[int, dict[str, Any]] = {}
+    for dimension, results in dimension_results:
+        for rank, item in enumerate(results, start=1):
+            chunk_id = item.get("chunk_id")
+            if chunk_id is None:
+                continue
+            try:
+                chunk_id = int(chunk_id)
+            except (TypeError, ValueError):
+                continue
+
+            record = merged.get(chunk_id)
+            if record is None:
+                record = {
+                    **item,
+                    "chunk_id": chunk_id,
+                    "retrieval_sources": list(
+                        dict.fromkeys(item.get("retrieval_sources", []))
+                    ),
+                    "comparison_dimensions": [],
+                    "comparison_score": 0.0,
+                    "subquery_retrieval_score": float(
+                        item.get("retrieval_score") or 0.0
+                    ),
+                }
+                merged[chunk_id] = record
+            else:
+                record["retrieval_sources"] = list(
+                    dict.fromkeys(
+                        [
+                            *record.get("retrieval_sources", []),
+                            *item.get("retrieval_sources", []),
+                        ]
+                    )
+                )
+                record["subquery_retrieval_score"] = max(
+                    float(record.get("subquery_retrieval_score") or 0.0),
+                    float(item.get("retrieval_score") or 0.0),
+                )
+                for score_key in ("bm25_score", "vector_score"):
+                    incoming = item.get(score_key)
+                    current = record.get(score_key)
+                    if incoming is not None and (
+                        current is None or float(incoming) > float(current)
+                    ):
+                        record[score_key] = incoming
+                for rank_key in ("bm25_rank", "vector_rank"):
+                    incoming = item.get(rank_key)
+                    current = record.get(rank_key)
+                    if incoming is not None and (
+                        current is None or int(incoming) < int(current)
+                    ):
+                        record[rank_key] = incoming
+
+            record["comparison_score"] += 1.0 / (RRF_K + rank)
+            if dimension not in record["comparison_dimensions"]:
+                record["comparison_dimensions"].append(dimension)
+
+    candidates = []
+    for record in merged.values():
+        record["retrieval_score"] = round(record["comparison_score"], 8)
+        candidates.append(record)
+
+    return select_diverse_ranked_results(
+        candidates,
+        limit=limit,
+        max_per_paper=max_per_paper,
+    )
+
+
+def fuse_single_paper_dimension_results(
+    dimension_results: list[tuple[str, list[dict[str, Any]]]],
+    *,
+    limit: int = MAX_SINGLE_PAPER_DIMENSION_CANDIDATES,
+    max_per_paper: int | None = None,
+) -> list[dict[str, Any]]:
+    """Fuse single-paper dimension retrievals without marking a comparison."""
+    fused = fuse_comparison_results(
+        dimension_results,
+        limit=limit,
+        max_per_paper=max_per_paper or limit,
+    )
+    normalized: list[dict[str, Any]] = []
+    for item in fused:
+        record = dict(item)
+        record["retrieval_dimensions"] = list(
+            record.pop("comparison_dimensions", [])
+        )
+        record.pop("comparison_score", None)
+        normalized.append(record)
+    return normalized
+
+
 # ============================================================
-# 十四、统一检查向量检索结果
+# 十四、全库自动比较的保守论文级归类
+# ============================================================
+
+_COMPARISON_STOP_WORDS = frozenset({
+    "a",
+    "adopt",
+    "adopted",
+    "adopting",
+    "adopts",
+    "an",
+    "and",
+    "apply",
+    "applied",
+    "applies",
+    "applying",
+    "are",
+    "as",
+    "at",
+    "by",
+    "employ",
+    "employed",
+    "employing",
+    "employs",
+    "for",
+    "from",
+    "implement",
+    "implemented",
+    "implementing",
+    "implements",
+    "in",
+    "incorporate",
+    "incorporated",
+    "incorporates",
+    "incorporating",
+    "into",
+    "is",
+    "its",
+    "leverage",
+    "leveraged",
+    "leverages",
+    "leveraging",
+    "of",
+    "on",
+    "or",
+    "our",
+    "the",
+    "their",
+    "these",
+    "this",
+    "those",
+    "to",
+    "under",
+    "use",
+    "used",
+    "uses",
+    "using",
+    "utilize",
+    "utilized",
+    "utilizes",
+    "utilizing",
+    "via",
+    "we",
+    "with",
+    "work",
+    "works",
+    "的",
+    "和",
+    "在",
+    "与",
+    "中",
+    "对",
+})
+
+_COMPARISON_GENERIC_TOPIC_TERMS = frozenset({
+    "adopt",
+    "adopts",
+    "adopted",
+    "adopting",
+    "agent",
+    "agents",
+    "ai",
+    "analysis",
+    "analyze",
+    "application",
+    "applications",
+    "approach",
+    "approaches",
+    "architecture",
+    "artificial",
+    "based",
+    "comprehensive",
+    "control",
+    "data",
+    "dataset",
+    "datasets",
+    "deep",
+    "employ",
+    "employs",
+    "employed",
+    "employing",
+    "evaluate",
+    "evaluated",
+    "evaluation",
+    "experiment",
+    "experimental",
+    "experiments",
+    "framework",
+    "frameworks",
+    "gpt",
+    "intelligence",
+    "large",
+    "language",
+    "learning",
+    "llm",
+    "llms",
+    "machine",
+    "method",
+    "methodology",
+    "methods",
+    "model",
+    "models",
+    "network",
+    "networks",
+    "neural",
+    "new",
+    "novel",
+    "paper",
+    "papers",
+    "performance",
+    "propose",
+    "proposed",
+    "rag",
+    "reinforcement",
+    "research",
+    "result",
+    "results",
+    "setup",
+    "study",
+    "survey",
+    "system",
+    "systems",
+    "task",
+    "tasks",
+    "technique",
+    "techniques",
+    "transformer",
+    "transformers",
+    "use",
+    "uses",
+    "used",
+    "using",
+    "work",
+    "works",
+    "模型",
+    "方法",
+    "研究",
+    "系统",
+    "网络",
+    "评估",
+    "学习",
+    "智能",
+    "性能",
+    "实验",
+    "分析",
+    "数据",
+})
+
+_COMPARISON_BROAD_METHOD_TERMS = (
+    _COMPARISON_GENERIC_TOPIC_TERMS
+    | frozenset({
+        "api",
+        "architecture",
+        "augmented",
+        "baseline",
+        "cpu",
+        "fine",
+        "framework",
+        "generation",
+        "gpu",
+        "hybrid",
+        "language",
+        "multi",
+        "neural",
+        "prompt",
+        "prompting",
+        "prompts",
+        "retrieval",
+        "self",
+        "tpu",
+        "tuning",
+    })
+)
+
+_COMPARISON_BROAD_ACRONYMS = frozenset({
+    "ai",
+    "api",
+    "cpu",
+    "gpt",
+    "gpu",
+    "llm",
+    "llms",
+    "nlp",
+    "rag",
+    "rl",
+    "tpu",
+})
+
+_COMPARISON_USE_CUE_PATTERN = re.compile(
+    r"\b(?:use[sd]?|using|employ(?:s|ed|ing)?|adopt(?:s|ed|ing)?|"
+    r"implement(?:s|ed|ing)?|incorporat(?:e|es|ed|ing)|"
+    r"leverag(?:e|es|ed|ing)|appl(?:y|ies|ied|ying)|"
+    r"utili[sz](?:e|es|ed|ing)|based\s+on)\b|"
+    r"采用|使用|应用|基于|结合|引入|利用",
+    re.IGNORECASE,
+)
+
+_COMPARISON_BACKGROUND_CUE_PATTERN = re.compile(
+    r"\b(?:(?:previous|prior|existing|earlier|related|other)\s+"
+    r"(?:work|works|study|studies|method|methods|approach|approaches)|"
+    r"literature|baseline|related\s+work|survey|review)\b|"
+    r"已有|先前|现有(?:工作|研究|方法)|相关工作|相关研究|文献",
+    re.IGNORECASE,
+)
+
+_COMPARISON_NEGATED_USE_PATTERN = re.compile(
+    r"\b(?:do|does|did)\s+not\s+"
+    r"(?:use|employ|adopt|implement|apply|leverage)\b|"
+    r"\bwithout\s+(?:using|employing|adopting|implementing)\b|"
+    r"(?:不|未|没有)(?:采用|使用|应用|基于|引入|利用)",
+    re.IGNORECASE,
+)
+
+_EXPLICIT_CROSS_TOPIC_MARKERS = (
+    "跨领域",
+    "跨主题",
+    "跨学科",
+    "不同领域",
+    "不同主题",
+    "cross-domain",
+    "cross domain",
+    "cross-topic",
+    "cross topic",
+    "interdisciplinary",
+)
+
+
+@dataclass(frozen=True)
+class ComparisonPaperProfile:
+    paper_id: int
+    title: str
+    page_text: str = ""
+
+
+@dataclass
+class PaperComparisonGrouping:
+    primary_contexts: list[dict[str, Any]]
+    bridge_contexts: list[dict[str, Any]]
+    insufficient_contexts: list[dict[str, Any]]
+    primary_paper_ids: tuple[int, ...]
+    bridge_paper_ids: tuple[int, ...]
+    insufficient_paper_ids: tuple[int, ...]
+    bridge_matches: list[dict[str, Any]]
+
+
+@dataclass(frozen=True)
+class ComparisonAnswerSelection:
+    contexts: list[dict[str, Any]]
+    fallback_to_filtered: bool
+    comparison_allowed: bool = False
+    reason: str = ""
+    selected_paper_ids: tuple[int, ...] = ()
+
+
+@dataclass(frozen=True)
+class _ComparisonProfileFeatures:
+    paper_id: int
+    title_specific_terms: frozenset[str]
+    title_phrases: frozenset[tuple[str, ...]]
+    document_tokens: tuple[str, ...]
+
+
+def _context_paper_id(context: dict[str, Any]) -> int | None:
+    value = context.get("paper_id")
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _normalize_comparison_tokens(text: str) -> list[str]:
+    normalized = re.sub(r"[\u2010-\u2015-]", " ", text or "")
+    tokens = []
+    for raw_token in tokenize(normalized):
+        for part in re.split(r"[_/+.]+", raw_token):
+            part = part.strip("'-")
+            if part:
+                tokens.append(part)
+    return tokens
+
+
+def _is_distinctive_topic_token(token: str) -> bool:
+    if (
+        not token
+        or token in _COMPARISON_STOP_WORDS
+        or token in _COMPARISON_GENERIC_TOPIC_TERMS
+    ):
+        return False
+    return any(character.isalpha() for character in token)
+
+
+def _topic_content_tokens(text: str) -> list[str]:
+    return [
+        token
+        for token in _normalize_comparison_tokens(text)
+        if token not in _COMPARISON_STOP_WORDS
+    ]
+
+
+def _topic_phrases(tokens: list[str]) -> set[tuple[str, ...]]:
+    phrases: set[tuple[str, ...]] = set()
+    for size in range(2, 5):
+        for index in range(len(tokens) - size + 1):
+            phrase = tuple(tokens[index:index + size])
+            if any(_is_distinctive_topic_token(token) for token in phrase):
+                phrases.add(phrase)
+    return phrases
+
+
+def _phrase_in_tokens(
+    phrase: tuple[str, ...],
+    tokens: Sequence[str],
+) -> bool:
+    if len(phrase) > len(tokens):
+        return False
+    width = len(phrase)
+    return any(
+        tuple(tokens[index:index + width]) == phrase
+        for index in range(len(tokens) - width + 1)
+    )
+
+
+def _build_comparison_profile_features(
+    profile: ComparisonPaperProfile,
+) -> _ComparisonProfileFeatures:
+    title_tokens = _topic_content_tokens(profile.title)
+    body_tokens = _topic_content_tokens(profile.page_text)
+    return _ComparisonProfileFeatures(
+        paper_id=profile.paper_id,
+        title_specific_terms=frozenset(
+            token
+            for token in title_tokens
+            if _is_distinctive_topic_token(token)
+        ),
+        title_phrases=frozenset(_topic_phrases(title_tokens)),
+        document_tokens=tuple([*title_tokens, *body_tokens]),
+    )
+
+
+def _primary_topic_match(
+    left: _ComparisonProfileFeatures,
+    right: _ComparisonProfileFeatures,
+) -> dict[str, Any] | None:
+    shared_title_terms = sorted(
+        left.title_specific_terms.intersection(right.title_specific_terms)
+    )
+    if len(shared_title_terms) < 2:
+        return None
+
+    shared_phrases = {
+        phrase
+        for phrase in left.title_phrases
+        if _phrase_in_tokens(phrase, right.document_tokens)
+    }
+    shared_phrases.update(
+        phrase
+        for phrase in right.title_phrases
+        if _phrase_in_tokens(phrase, left.document_tokens)
+    )
+    if not shared_phrases:
+        return None
+
+    return {
+        "paper_ids": (left.paper_id, right.paper_id),
+        "object_terms": shared_title_terms,
+        "problem_phrases": sorted(" ".join(phrase) for phrase in shared_phrases),
+    }
+
+
+def load_comparison_paper_profiles(
+    db: Session,
+    contexts: list[dict[str, Any]],
+) -> dict[int, ComparisonPaperProfile]:
+    context_titles: dict[int, str] = {}
+    for context in contexts:
+        paper_id = _context_paper_id(context)
+        if paper_id is None:
+            continue
+        title = str(context.get("paper_title") or "")
+        if title and paper_id not in context_titles:
+            context_titles[paper_id] = title
+
+    paper_ids = sorted(context_titles)
+    if not paper_ids:
+        return {}
+
+    paper_rows = (
+        db.query(Paper.id, Paper.title)
+        .filter(Paper.id.in_(paper_ids))
+        .all()
+    )
+    title_map = {
+        int(paper_id): str(title or "")
+        for paper_id, title in paper_rows
+    }
+
+    page_rows = (
+        db.query(PaperPage.paper_id, PaperPage.page_number, PaperPage.text)
+        .filter(
+            PaperPage.paper_id.in_(paper_ids),
+            PaperPage.page_number <= 2,
+        )
+        .order_by(PaperPage.paper_id.asc(), PaperPage.page_number.asc())
+        .all()
+    )
+    pages_by_paper: dict[int, list[str]] = defaultdict(list)
+    for paper_id, _page_number, text in page_rows:
+        if text:
+            pages_by_paper[int(paper_id)].append(str(text))
+
+    return {
+        paper_id: ComparisonPaperProfile(
+            paper_id=paper_id,
+            title=title_map.get(paper_id) or context_titles.get(paper_id, ""),
+            page_text="\n".join(pages_by_paper.get(paper_id, [])),
+        )
+        for paper_id in paper_ids
+    }
+
+
+def _is_specific_method_token(token: str) -> bool:
+    if not any(character.isalpha() for character in token):
+        return False
+    if (
+        token in _COMPARISON_STOP_WORDS
+        or token in _COMPARISON_BROAD_METHOD_TERMS
+    ):
+        return False
+    return len(token) >= 2
+
+
+def _specific_method_terms_in_text(text: str) -> set[str]:
+    terms: set[str] = set()
+    sentences = re.split(r"(?<=[.!?。！？;；])\s+|[;\n]+", text or "")
+    for sentence in sentences:
+        if not sentence.strip():
+            continue
+        if not _COMPARISON_USE_CUE_PATTERN.search(sentence):
+            continue
+        if _COMPARISON_BACKGROUND_CUE_PATTERN.search(sentence):
+            continue
+        if _COMPARISON_NEGATED_USE_PATTERN.search(sentence):
+            continue
+
+        normalized_tokens = _normalize_comparison_tokens(sentence)
+        content_tokens = [
+            token
+            for token in normalized_tokens
+            if token not in _COMPARISON_STOP_WORDS
+        ]
+        for size in range(2, 5):
+            for index in range(len(content_tokens) - size + 1):
+                phrase = tuple(content_tokens[index:index + size])
+                if any(_is_specific_method_token(token) for token in phrase):
+                    terms.add(" ".join(phrase))
+
+        for acronym in re.findall(r"\b[A-Z][A-Z0-9]{2,}\b", sentence):
+            normalized_acronym = acronym.casefold()
+            alphabetic_prefix = re.sub(r"\d+$", "", normalized_acronym)
+            if (
+                normalized_acronym not in _COMPARISON_BROAD_ACRONYMS
+                and alphabetic_prefix not in _COMPARISON_BROAD_ACRONYMS
+            ):
+                terms.add(normalized_acronym)
+
+        for identifier in normalized_tokens:
+            if (
+                any(character.isdigit() for character in identifier)
+                and any(character.isalpha() for character in identifier)
+                and _is_specific_method_token(identifier)
+                and identifier not in _COMPARISON_BROAD_ACRONYMS
+            ):
+                terms.add(identifier)
+    return terms
+
+
+def _method_evidence_by_paper(
+    contexts: list[dict[str, Any]],
+) -> dict[int, dict[str, list[dict[str, Any]]]]:
+    evidence_by_paper: dict[int, dict[str, list[dict[str, Any]]]] = defaultdict(
+        lambda: defaultdict(list)
+    )
+    for context in contexts:
+        paper_id = _context_paper_id(context)
+        if paper_id is None:
+            continue
+        terms = _specific_method_terms_in_text(str(context.get("text") or ""))
+        location = {
+            "paper_id": paper_id,
+            "chunk_id": context.get("chunk_id"),
+            "page_number": context.get("page_number"),
+        }
+        for term in terms:
+            if location not in evidence_by_paper[paper_id][term]:
+                evidence_by_paper[paper_id][term].append(location)
+    return evidence_by_paper
+
+
+def _non_nested_methods(methods: set[str]) -> list[str]:
+    ordered = sorted(
+        methods,
+        key=lambda method: (-len(method.split()), method),
+    )
+    selected: list[tuple[str, set[str]]] = []
+    for method in ordered:
+        words = set(method.split())
+        if any(words.issubset(existing_words) for _, existing_words in selected):
+            continue
+        selected.append((method, words))
+    return [method for method, _ in selected]
+
+
+def _paper_context_score(
+    contexts_by_paper: dict[int, list[dict[str, Any]]],
+    paper_id: int,
+) -> float:
+    score = 0.0
+    for context in contexts_by_paper.get(paper_id, []):
+        try:
+            score += float(context.get("retrieval_score") or 0.0)
+        except (TypeError, ValueError):
+            continue
+    return score
+
+
+def classify_comparison_contexts(
+    contexts: list[dict[str, Any]],
+    profiles: dict[int, ComparisonPaperProfile],
+) -> PaperComparisonGrouping:
+    contexts_by_paper: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    for context in contexts:
+        paper_id = _context_paper_id(context)
+        if paper_id is not None:
+            contexts_by_paper[paper_id].append(context)
+
+    effective_profiles: dict[int, ComparisonPaperProfile] = {}
+    for paper_id, paper_contexts in contexts_by_paper.items():
+        if paper_id in profiles:
+            effective_profiles[paper_id] = profiles[paper_id]
+        else:
+            title = str(
+                next(
+                    (
+                        context.get("paper_title")
+                        for context in paper_contexts
+                        if context.get("paper_title")
+                    ),
+                    "",
+                )
+            )
+            effective_profiles[paper_id] = ComparisonPaperProfile(
+                paper_id=paper_id,
+                title=title,
+            )
+
+    paper_ids = sorted(effective_profiles)
+    profile_features = {
+        paper_id: _build_comparison_profile_features(profile)
+        for paper_id, profile in effective_profiles.items()
+    }
+    primary_edges: list[dict[str, Any]] = []
+    for left_index, left_paper_id in enumerate(paper_ids):
+        for right_paper_id in paper_ids[left_index + 1:]:
+            match = _primary_topic_match(
+                profile_features[left_paper_id],
+                profile_features[right_paper_id],
+            )
+            if match is None:
+                continue
+            match["score"] = (
+                len(match["object_terms"]),
+                len(match["problem_phrases"]),
+                _paper_context_score(contexts_by_paper, left_paper_id)
+                + _paper_context_score(contexts_by_paper, right_paper_id),
+            )
+            primary_edges.append(match)
+
+    primary_paper_ids: set[int] = set()
+    if primary_edges:
+        primary_edges.sort(
+            key=lambda item: (
+                item["score"],
+                -item["paper_ids"][0],
+                -item["paper_ids"][1],
+            ),
+            reverse=True,
+        )
+        primary_paper_ids.update(primary_edges[0]["paper_ids"])
+
+        remaining_ids = sorted(
+            (
+                paper_id
+                for paper_id in paper_ids
+                if paper_id not in primary_paper_ids
+            ),
+            key=lambda paper_id: (
+                -_paper_context_score(contexts_by_paper, paper_id),
+                paper_id,
+            ),
+        )
+        for candidate_id in remaining_ids:
+            if all(
+                _primary_topic_match(
+                    profile_features[candidate_id],
+                    profile_features[primary_id],
+                )
+                is not None
+                for primary_id in primary_paper_ids
+            ):
+                primary_paper_ids.add(candidate_id)
+
+    evidence_by_paper = _method_evidence_by_paper(contexts)
+    bridge_paper_ids: set[int] = set()
+    bridge_matches: list[dict[str, Any]] = []
+    for left_index, left_paper_id in enumerate(paper_ids):
+        for right_paper_id in paper_ids[left_index + 1:]:
+            if left_paper_id in primary_paper_ids and right_paper_id in primary_paper_ids:
+                continue
+            if _primary_topic_match(
+                profile_features[left_paper_id],
+                profile_features[right_paper_id],
+            ) is not None:
+                continue
+
+            left_terms = evidence_by_paper.get(left_paper_id, {})
+            right_terms = evidence_by_paper.get(right_paper_id, {})
+            shared_methods = set(left_terms).intersection(right_terms)
+            for method in _non_nested_methods(shared_methods):
+                if left_paper_id not in primary_paper_ids:
+                    bridge_paper_ids.add(left_paper_id)
+                if right_paper_id not in primary_paper_ids:
+                    bridge_paper_ids.add(right_paper_id)
+                bridge_matches.append({
+                    "method": method,
+                    "paper_ids": [left_paper_id, right_paper_id],
+                    "evidence": [
+                        *left_terms[method],
+                        *right_terms[method],
+                    ],
+                })
+
+    primary_contexts = []
+    bridge_contexts = []
+    insufficient_contexts = []
+    for context in contexts:
+        paper_id = _context_paper_id(context)
+        if paper_id in primary_paper_ids:
+            primary_contexts.append(context)
+        elif paper_id in bridge_paper_ids:
+            bridge_contexts.append(context)
+        else:
+            insufficient_contexts.append(context)
+
+    return PaperComparisonGrouping(
+        primary_contexts=primary_contexts,
+        bridge_contexts=bridge_contexts,
+        insufficient_contexts=insufficient_contexts,
+        primary_paper_ids=tuple(sorted(primary_paper_ids)),
+        bridge_paper_ids=tuple(sorted(bridge_paper_ids)),
+        insufficient_paper_ids=tuple(
+            paper_id
+            for paper_id in paper_ids
+            if (
+                paper_id not in primary_paper_ids
+                and paper_id not in bridge_paper_ids
+            )
+        ),
+        bridge_matches=bridge_matches,
+    )
+
+
+def select_comparison_answer_contexts(
+    filtered_contexts: list[dict[str, Any]],
+    grouping: PaperComparisonGrouping,
+) -> ComparisonAnswerSelection:
+    if not filtered_contexts:
+        return ComparisonAnswerSelection(
+            contexts=[],
+            fallback_to_filtered=False,
+        )
+    if len(grouping.primary_paper_ids) >= 2 and grouping.primary_contexts:
+        return ComparisonAnswerSelection(
+            contexts=grouping.primary_contexts,
+            fallback_to_filtered=False,
+            comparison_allowed=True,
+            reason="related_papers_available",
+            selected_paper_ids=grouping.primary_paper_ids,
+        )
+    if len(grouping.primary_paper_ids) == 1:
+        single_paper_contexts = [
+            context
+            for context in grouping.primary_contexts
+            if _context_paper_id(context)
+            == grouping.primary_paper_ids[0]
+        ]
+        return ComparisonAnswerSelection(
+            contexts=single_paper_contexts,
+            fallback_to_filtered=True,
+            comparison_allowed=False,
+            reason="single_related_paper",
+            selected_paper_ids=grouping.primary_paper_ids,
+        )
+    return ComparisonAnswerSelection(
+        contexts=[],
+        fallback_to_filtered=False,
+        comparison_allowed=False,
+        reason="no_shared_topic_for_comparison",
+        selected_paper_ids=(),
+    )
+
+
+def should_classify_automatic_comparison_papers(
+    *,
+    comparison_subqueries: list[dict[str, str]],
+    paper_id: int | None,
+    paper_ids: list[int] | None,
+) -> bool:
+    return (
+        bool(comparison_subqueries)
+        and paper_id is None
+        and paper_ids is None
+    )
+
+
+def is_explicit_cross_topic_comparison(query: str) -> bool:
+    normalized = " ".join((query or "").split()).casefold()
+    return any(marker in normalized for marker in _EXPLICIT_CROSS_TOPIC_MARKERS)
+
+
+# ============================================================
+# 十五、统一检查向量检索结果
 # ============================================================
 
 def _filter_vector_results(
@@ -1186,8 +2386,37 @@ def _filter_vector_results(
     return filtered
 
 
+def _filter_global_vector_results(
+    vector_results: list[dict[str, Any]],
+    reference_chunk_ids: set[int],
+    title_map: dict[int, str],
+) -> list[dict[str, Any]]:
+    filtered = []
+    for item in vector_results:
+        result = dict(item)
+        try:
+            paper_id = int(result.get("paper_id"))
+            chunk_id = int(result.get("chunk_id"))
+        except (TypeError, ValueError):
+            continue
+        if paper_id not in title_map or chunk_id in reference_chunk_ids:
+            continue
+        if is_non_body_chunk(
+            text=result.get("text", ""),
+            reference_chunk_ids=reference_chunk_ids,
+            chunk_id=chunk_id,
+            content_type=result.get("content_type", "paragraph"),
+        ):
+            continue
+        result["paper_id"] = paper_id
+        result["chunk_id"] = chunk_id
+        result["paper_title"] = title_map[paper_id]
+        filtered.append(result)
+    return filtered
+
+
 # ============================================================
-# 十五、单篇论文混合检索
+# 十六、单篇论文混合检索
 # ============================================================
 
 def _search_single_paper_hybrid(
@@ -1328,7 +2557,7 @@ def _search_single_paper_hybrid(
 
 
 # ============================================================
-# 十六、混合检索主入口
+# 十七、混合检索主入口
 # ============================================================
 
 def search_chunks_hybrid(
@@ -1406,58 +2635,101 @@ def search_chunks_hybrid(
         f"每篇候选数量={candidate_limit}"
     )
 
-    paper_results: dict[
-        int,
-        list[dict[str, Any]]
-    ] = {}
-
+    reference_chunk_ids: set[int] = set()
     for current_paper_id in paper_ids:
-
         try:
-            results = _search_single_paper_hybrid(
-                db=db,
-                query=query,
-                paper_id=current_paper_id,
-                candidate_limit=candidate_limit,
-                title_map=title_map,
+            reference_chunk_ids.update(
+                detect_reference_chunk_ids(
+                    db=db,
+                    paper_id=current_paper_id,
+                )
+            )
+        except Exception:
+            logger.exception(
+                "Reference region detection failed for paper_id=%s",
+                current_paper_id,
             )
 
-            if results:
-                paper_results[current_paper_id] = results
+    recall_limit = (
+        candidate_limit * FILTER_CANDIDATE_MULTIPLIER
+    )
+    bm25_failed = False
+    vector_failed = False
 
-            print(
-                f"[逐篇检索] "
-                f"paper_id={current_paper_id}, "
-                f"有效正文证据={len(results)}"
-            )
-
-        except Exception as exc:
-            print(
-                f"[逐篇检索失败] "
-                f"paper_id={current_paper_id}, "
-                f"错误={exc}"
-            )
-
-    if not paper_results:
-        print(
-            "[全库混合检索] "
-            "没有检索到有效正文证据。"
+    try:
+        bm25_results = search_chunks_bm25(
+            db=db,
+            query=query,
+            limit=recall_limit,
+            paper_id=None,
+            reference_chunk_ids=reference_chunk_ids,
         )
-        return []
+    except Exception:
+        logger.exception(
+            "BM25 retrieval failed for full library",
+        )
+        bm25_results = []
+        bm25_failed = True
 
-    # ========================================================
-    # 论文多样性证据选择
-    # ========================================================
+    try:
+        vector_results = search_similar_chunks(
+            query=query,
+            limit=recall_limit,
+            paper_id=None,
+        )
+        vector_results = _filter_global_vector_results(
+            vector_results=vector_results,
+            reference_chunk_ids=reference_chunk_ids,
+            title_map=title_map,
+        )
+    except Exception:
+        logger.exception(
+            "Vector retrieval failed for full library",
+        )
+        vector_results = []
+        vector_failed = True
 
-    final_results = select_diverse_paper_results(
-        paper_results=paper_results,
+    if bm25_failed or vector_failed:
+        available_channels = [
+            name
+            for name, failed in (
+                ("BM25", bm25_failed),
+                ("vector", vector_failed),
+            )
+            if not failed
+        ]
+        logger.warning(
+            "Degraded full-library hybrid retrieval; "
+            "available channels=%s",
+            ", ".join(available_channels) or "none",
+        )
+
+    fused_results = reciprocal_rank_fusion(
+        bm25_results=bm25_results,
+        vector_results=vector_results,
+        limit=candidate_limit * 2,
+        prefer_absolute_scores=True,
+    )
+    fused_results = [
+        item
+        for item in fused_results
+        if not is_non_body_chunk(
+            text=item.get("text", ""),
+            reference_chunk_ids=reference_chunk_ids,
+            chunk_id=item.get("chunk_id"),
+            content_type=item.get("content_type", "paragraph"),
+        )
+    ]
+
+    final_results = select_diverse_ranked_results(
+        results=fused_results,
         limit=limit,
+        max_per_paper=2,
     )
 
     print(
         f"[全库混合检索完成] query={query!r}, "
         f"知识库论文数={len(paper_ids)}, "
-        f"有正文结果论文数={len(paper_results)}, "
         f"最终证据数={len(final_results)}"
     )
 

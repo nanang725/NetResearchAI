@@ -33,7 +33,7 @@
               <p class="eyebrow">READING SURFACE</p>
               <h3>第 {{ currentPage }} / {{ paper.page_count }} 页</h3>
               <p class="muted">
-                结构内容来自已持久化解析结果；翻译仅用于辅助阅读。
+                默认显示原始 PDF；结构化与纯文本模式用于辅助阅读。
               </p>
             </div>
             <el-pagination
@@ -46,13 +46,14 @@
             />
           </div>
 
-          <div v-if="current" class="reader-toolbar">
+          <div v-if="paper" class="reader-toolbar">
             <el-radio-group v-model="viewMode" size="small">
+              <el-radio-button value="pdf">原始 PDF</el-radio-button>
               <el-radio-button value="structured">结构化阅读</el-radio-button>
               <el-radio-button value="text">纯文本阅读</el-radio-button>
             </el-radio-group>
 
-            <div class="translation-controls">
+            <div v-if="current" class="translation-controls">
               <el-select v-model="translationDirection" size="small" style="width: 150px">
                 <el-option label="英文 → 中文" value="en_to_zh" />
                 <el-option label="中文 → 英文" value="zh_to_en" />
@@ -68,7 +69,7 @@
             </div>
           </div>
 
-          <article v-if="current" class="page-content">
+          <article v-if="current && viewMode !== 'pdf'" class="page-content">
             <header class="page-header">
               <div>
                 <strong>Page {{ current.page_number }}</strong>
@@ -111,60 +112,56 @@
                   v-for="element in orderedElements"
                   :id="`element-${element.id}`"
                   :key="element.id"
-                  class="element-card"
+                  class="element-item"
                   :class="`element-${element.element_type}`"
                 >
-                  <header class="element-header">
-                    <div class="element-heading">
-                      <el-tag size="small" effect="plain">
-                        {{ elementTypeLabel(element.element_type) }}
-                      </el-tag>
-                      <span class="element-index">
-                        Page {{ current.page_number }} · #{{ element.element_index + 1 }}
-                      </span>
-                    </div>
-                    <el-button
-                      v-if="element.text.trim()"
-                      link
-                      type="primary"
-                      :loading="translationLoading[elementTranslationKey(element.id)]"
-                      @click="translateElement(element)"
-                    >
-                      翻译此段
-                    </el-button>
-                  </header>
-
-                  <div v-if="element.section_path || element.bbox" class="element-locator">
-                    <span v-if="element.section_path">{{ element.section_path }}</span>
-                    <span v-if="element.bbox" class="mono">bbox {{ formatBbox(element.bbox) }}</span>
-                  </div>
-
                   <h4 v-if="element.element_type === 'section'" class="section-title">
-                    {{ element.text }}
+                    {{ element.text || "该元素没有可显示文本。" }}
                   </h4>
 
-                  <table
+                  <div
                     v-else-if="element.element_type === 'table' && tableRows(element).length"
-                    class="table-preview"
+                    class="table-extraction"
+                    role="group"
+                    aria-label="表格解析文本"
                   >
-                    <tbody>
-                      <tr v-for="(row, rowIndex) in tableRows(element)" :key="rowIndex">
-                        <td v-for="(cell, cellIndex) in row" :key="cellIndex">{{ cell }}</td>
-                      </tr>
-                    </tbody>
-                  </table>
+                    <div class="element-kind-label">表格解析文本</div>
+                    <p class="table-extraction-note">
+                      以下内容仅按解析结果展示，不代表原始表格排版。
+                    </p>
+                    <div class="table-extraction-scroll">
+                      <div
+                        v-for="(row, rowIndex) in tableRows(element)"
+                        :key="rowIndex"
+                        class="table-extraction-row"
+                      >
+                        <span
+                          v-for="(cell, cellIndex) in row"
+                          :key="cellIndex"
+                        >{{ cell }}</span>
+                      </div>
+                    </div>
+                  </div>
 
-                  <div v-else-if="element.element_type === 'figure'" class="figure-meta">
-                    图像对象
-                    <span v-if="figureMetadata(element)"> · {{ figureMetadata(element) }}</span>
+                  <div
+                    v-else-if="element.element_type === 'figure'"
+                    class="figure-unavailable"
+                    role="note"
+                  >
+                    <p class="figure-unavailable-title">图片资源不可用</p>
+                    <p>当前解析结果未提供可直接展示的图像资源。</p>
                   </div>
 
                   <pre
                     v-else-if="element.element_type === 'formula'"
                     class="formula-preview"
-                  >{{ element.text }}</pre>
+                  >{{ element.text || "该公式没有可显示文本。" }}</pre>
 
-                  <p v-else class="element-text">
+                  <p
+                    v-else
+                    class="element-text"
+                    :class="{ 'element-caption': element.element_type === 'figure_caption' }"
+                  >
                     {{ element.text || "该元素没有可显示文本。" }}
                   </p>
 
@@ -185,6 +182,61 @@
                       {{ translations[elementTranslationKey(element.id)].disclaimer }}
                     </p>
                   </section>
+
+                  <div class="element-tools">
+                    <details class="element-technical-details">
+                      <summary>元素详情</summary>
+                      <dl>
+                        <div>
+                          <dt>解析类型</dt>
+                          <dd>{{ elementTypeLabel(element.element_type) }}</dd>
+                        </div>
+                        <div>
+                          <dt>页码与序号</dt>
+                          <dd class="mono">
+                            Page {{ current.page_number }} · #{{ element.element_index + 1 }}
+                          </dd>
+                        </div>
+                        <div>
+                          <dt>元素 ID</dt>
+                          <dd class="mono">{{ element.id }}</dd>
+                        </div>
+                        <div v-if="element.section_path">
+                          <dt>结构路径</dt>
+                          <dd>{{ element.section_path }}</dd>
+                        </div>
+                        <div v-if="element.bbox">
+                          <dt>bbox</dt>
+                          <dd class="mono">{{ formatBbox(element.bbox) }}</dd>
+                        </div>
+                        <div>
+                          <dt>提取状态</dt>
+                          <dd class="mono">{{ element.extraction_status }}</dd>
+                        </div>
+                        <div>
+                          <dt>置信度</dt>
+                          <dd class="mono">
+                            {{ element.confidence === null ? "未提供" : element.confidence.toFixed(2) }}
+                          </dd>
+                        </div>
+                        <div v-if="figureMetadata(element)">
+                          <dt>图像元数据</dt>
+                          <dd class="mono">{{ figureMetadata(element) }}</dd>
+                        </div>
+                      </dl>
+                    </details>
+
+                    <el-button
+                      v-if="element.text.trim()"
+                      link
+                      type="primary"
+                      class="element-translate"
+                      :loading="translationLoading[elementTranslationKey(element.id)]"
+                      @click="translateElement(element)"
+                    >
+                      翻译此段
+                    </el-button>
+                  </div>
                 </section>
               </div>
               <el-empty
@@ -193,6 +245,34 @@
               />
             </template>
           </article>
+
+          <section
+            v-if="paper && viewMode === 'pdf'"
+            class="pdf-reader-region"
+            aria-label="原始 PDF 阅读器"
+          >
+            <div v-if="pdfLoading" class="pdf-reader-state" role="status">
+              正在加载原始 PDF…
+            </div>
+            <div v-else-if="pdfError" class="pdf-reader-error" role="alert">
+              <h4>原始 PDF 无法显示</h4>
+              <p>{{ pdfError }}</p>
+              <el-button
+                v-if="paper.pages.length"
+                type="primary"
+                @click="openStructuredReading"
+              >
+                切换到结构化阅读
+              </el-button>
+            </div>
+            <iframe
+              v-else-if="pdfReady"
+              :src="pdfFrameUrl"
+              class="pdf-reader-frame"
+              :title="`${paper.original_filename} 原始 PDF`"
+              @error="handlePdfFrameError"
+            ></iframe>
+          </section>
         </section>
 
         <aside class="context-column">
@@ -232,9 +312,9 @@
             <div class="context-heading">
               <div>
                 <p class="eyebrow">STRUCTURE</p>
-                <h3>本页结构</h3>
+                <h3>页面结构定位</h3>
               </div>
-              <span class="context-count">{{ currentSections.length }} 节</span>
+              <span class="context-count">{{ currentSections.length }} 项</span>
             </div>
             <div v-if="currentSections.length" class="section-jump-list">
               <button
@@ -253,7 +333,7 @@
               :image-size="54"
             />
             <div class="location-legend">
-              <span>证据定位包含页码、结构序号与可用布局坐标。</span>
+              <span>这里按解析类型列出本页定位点，不代表可靠目录。</span>
             </div>
           </section>
         </aside>
@@ -287,15 +367,25 @@ const router = useRouter();
 const paper = ref<PaperDetail | null>(null);
 const loading = ref(false);
 const currentPage = ref(1);
-const viewMode = ref<"structured" | "text">("structured");
+const viewMode = ref<"pdf" | "structured" | "text">("pdf");
+const pdfLoading = ref(false);
+const pdfReady = ref(false);
+const pdfError = ref("");
 const translationDirection = ref<TranslationDirection>("en_to_zh");
 const translations = ref<Record<string, TranslationResult>>({});
 const translationErrors = ref<Record<string, string>>({});
 const translationLoading = ref<Record<string, boolean>>({});
 let translationGeneration = 0;
+let pdfProbeController: AbortController | null = null;
 
 const current = computed(
   () => paper.value?.pages.find((item) => item.page_number === currentPage.value) ?? null,
+);
+const pdfUrl = computed(() =>
+  paper.value ? `/api/papers/${paper.value.id}/pdf` : "",
+);
+const pdfFrameUrl = computed(() =>
+  pdfUrl.value ? `${pdfUrl.value}#page=${currentPage.value}` : "",
 );
 const orderedElements = computed(() => orderedPageElements(current.value?.elements ?? []));
 const pageTranslationKey = computed(() =>
@@ -426,9 +516,101 @@ function translateElement(element: PaperElement) {
   void requestTranslation(elementTranslationKey(element.id), element.id);
 }
 
+function resetPdfReader() {
+  pdfProbeController?.abort();
+  pdfProbeController = null;
+  pdfLoading.value = false;
+  pdfReady.value = false;
+  pdfError.value = "";
+}
+
+function pdfRequestError(status: number): string {
+  if (status === 404) return "原始 PDF 文件不存在，无法显示原始排版。";
+  if (status === 403) return "原始 PDF 路径不在允许的存储目录内。";
+  if (status === 415) return "原始文件不是有效的 PDF。";
+  return `原始 PDF 加载失败（HTTP ${status}）。`;
+}
+
+async function preparePdfReader() {
+  const activePaper = paper.value;
+  if (!activePaper) return;
+
+  resetPdfReader();
+  const mediaType = activePaper.content_type.split(";")[0].trim().toLowerCase();
+  if (mediaType !== "application/pdf" || activePaper.file_size <= 0) {
+    pdfError.value = "该论文没有可用的原始 PDF 文件。";
+    viewMode.value = "structured";
+    return;
+  }
+
+  const controller = new AbortController();
+  pdfProbeController = controller;
+  pdfLoading.value = true;
+
+  try {
+    const response = await fetch(`/api/papers/${activePaper.id}/pdf`, {
+      headers: { Range: "bytes=0-4" },
+      cache: "no-store",
+      signal: controller.signal,
+    });
+
+    if (!response.ok) {
+      throw new Error(pdfRequestError(response.status));
+    }
+
+    const responseType = response.headers
+      .get("content-type")
+      ?.split(";")[0]
+      .trim()
+      .toLowerCase();
+    if (responseType !== "application/pdf") {
+      throw new Error("服务端未返回有效的 PDF 文件。");
+    }
+
+    const header = new Uint8Array(await response.arrayBuffer());
+    const isPdfHeader =
+      header.length >= 5
+      && header[0] === 0x25
+      && header[1] === 0x50
+      && header[2] === 0x44
+      && header[3] === 0x46
+      && header[4] === 0x2d;
+    if (!isPdfHeader) {
+      throw new Error("服务端返回的文件不是有效的 PDF。");
+    }
+
+    if (!controller.signal.aborted) {
+      pdfReady.value = true;
+    }
+  } catch (error) {
+    if (!controller.signal.aborted) {
+      pdfError.value = error instanceof Error && error.message.startsWith("原始")
+        ? error.message
+        : error instanceof Error && error.message.startsWith("服务端")
+          ? error.message
+          : "无法加载原始 PDF，请检查文件或服务状态后重试。";
+    }
+  } finally {
+    if (pdfProbeController === controller) {
+      pdfProbeController = null;
+      pdfLoading.value = false;
+    }
+  }
+}
+
+function openStructuredReading() {
+  viewMode.value = "structured";
+}
+
+function handlePdfFrameError() {
+  pdfReady.value = false;
+  pdfError.value = "浏览器无法显示原始 PDF，请切换到结构化阅读。";
+}
+
 async function loadDetail(id: number) {
   loading.value = true;
   resetTranslations();
+  resetPdfReader();
   try {
     paper.value = await fetchPaper(id);
     const requestedPage = Number(route.query.page);
@@ -439,6 +621,8 @@ async function loadDetail(id: number) {
     )
       ? requestedPage
       : 1;
+    viewMode.value = "pdf";
+    void preparePdfReader();
   } catch (error) {
     const message = error instanceof ApiError ? error.message : "加载论文详情失败";
     ElMessage.error(message);
@@ -609,6 +793,63 @@ watch(
   padding: 22px;
 }
 
+.pdf-reader-region {
+  min-width: 0;
+  background: var(--color-bg-subtle);
+  border-top: 1px solid var(--color-border-subtle);
+}
+
+.pdf-reader-frame {
+  display: block;
+  width: 100%;
+  height: clamp(
+    680px,
+    calc(100vh - var(--layout-topbar-height) - 24px),
+    1200px
+  );
+  min-height: 68vh;
+  background: #fff;
+  border: 0;
+}
+
+.pdf-reader-state,
+.pdf-reader-error {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 360px;
+  padding: 32px;
+}
+
+.pdf-reader-state {
+  color: var(--color-text-tertiary);
+  font-size: 13px;
+}
+
+.pdf-reader-error {
+  flex-direction: column;
+  gap: 10px;
+  text-align: center;
+}
+
+.pdf-reader-error h4 {
+  margin: 0;
+  color: var(--color-text-secondary);
+  font-size: 17px;
+}
+
+.pdf-reader-error p {
+  max-width: 520px;
+  margin: 0;
+  color: var(--color-text-tertiary);
+  font-size: 13px;
+  line-height: 1.65;
+}
+
+.pdf-reader-error .el-button {
+  margin-top: 6px;
+}
+
 .page-header {
   display: flex;
   align-items: center;
@@ -671,84 +912,211 @@ watch(
 .element-list {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 0;
 }
 
-.element-card {
+.element-item {
+  min-width: 0;
   scroll-margin-top: 150px;
-  border: 1px solid var(--line);
-  border-left: 3px solid var(--color-border-strong);
-  border-radius: 10px;
-  padding: 16px;
-  background: var(--color-surface);
+  padding: 0 0 18px;
 }
 
 .element-section {
-  border-left-color: var(--color-accent);
-  background: var(--color-accent-soft);
+  padding-top: 18px;
 }
 
 .element-table,
 .element-formula {
-  border-left-color: var(--color-info);
+  margin: 6px 0 20px;
 }
 
 .element-reference {
-  border-left-color: var(--color-success);
+  padding-bottom: 12px;
 }
 
-.element-header,
-.element-heading {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
+.section-title {
+  max-width: 78ch;
+  margin: 0;
+  padding-left: 12px;
+  border-left: 3px solid var(--color-accent);
+  font-size: 19px;
+  line-height: 1.45;
+  letter-spacing: -0.01em;
 }
 
-.element-index {
-  color: var(--muted);
-  font-family: var(--font-mono);
-  font-size: 10px;
+.element-text {
+  max-width: 78ch;
+  margin: 0;
+  color: var(--color-text-secondary);
+  font-size: 15px;
+  line-height: 1.82;
+  overflow-wrap: anywhere;
 }
 
-.element-locator {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px 14px;
-  padding: 7px 9px;
-  margin-top: 10px;
+.element-paragraph {
+  padding-bottom: 14px;
+}
+
+.element-caption {
+  padding-left: 14px;
+  border-left: 2px solid var(--color-border-strong);
+  font-size: 14px;
+  line-height: 1.72;
+}
+
+.element-kind-label {
+  color: var(--color-info);
+  font-size: 11px;
+  font-weight: 650;
+  letter-spacing: 0.02em;
+}
+
+.table-extraction {
+  width: 100%;
+  min-width: 0;
+  padding: 14px;
+  background: var(--color-bg-subtle);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+
+.table-extraction-note {
+  margin: 4px 0 0;
+  color: var(--color-text-tertiary);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.table-extraction-scroll {
+  max-width: 100%;
+  margin-top: 12px;
+  overflow-x: auto;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--color-surface);
+}
+
+.table-extraction-row {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(9rem, 18rem);
+  width: max-content;
+  min-width: 100%;
+}
+
+.table-extraction-row + .table-extraction-row {
+  border-top: 1px solid var(--line);
+}
+
+.table-extraction-row span {
+  min-width: 0;
+  padding: 8px 10px;
+  border-right: 1px solid var(--line);
+  color: var(--color-text-secondary);
+  font-size: 12px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.table-extraction-row span:last-child {
+  border-right: 0;
+}
+
+.figure-unavailable {
+  max-width: 78ch;
+  padding: 16px;
   color: var(--color-text-tertiary);
   background: var(--color-bg-subtle);
-  border-radius: var(--radius-sm);
-  font-size: 10px;
+  border: 1px dashed var(--color-border-strong);
+  border-radius: 10px;
 }
 
-.section-title,
-.element-text,
-.figure-meta {
-  margin: 12px 0 0;
-  line-height: 1.75;
+.figure-unavailable p {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.6;
 }
 
-.table-preview {
-  width: 100%;
-  border-collapse: collapse;
-  margin-top: 12px;
-  font-size: 13px;
-}
-
-.table-preview td {
-  border: 1px solid var(--line);
-  padding: 7px 9px;
-  vertical-align: top;
+.figure-unavailable .figure-unavailable-title {
+  margin-bottom: 3px;
+  color: var(--color-text-secondary);
+  font-size: 14px;
+  font-weight: 650;
 }
 
 .formula-preview {
-  margin-top: 12px;
+  max-width: 100%;
+  margin: 0;
   overflow-x: auto;
   background: var(--color-bg-subtle);
+  border-left: 3px solid var(--color-info);
+  border-radius: 6px;
+  padding: 14px;
+  color: var(--color-text-secondary);
+  font-size: 13px;
+  line-height: 1.7;
+  white-space: pre;
+}
+
+.element-tools {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  max-width: 78ch;
+  margin-top: 9px;
+}
+
+.element-technical-details {
+  flex: 1;
+  min-width: 0;
+  color: var(--color-text-tertiary);
+  font-size: 11px;
+}
+
+.element-technical-details summary {
+  width: max-content;
+  cursor: pointer;
+  user-select: none;
+}
+
+.element-technical-details summary:hover {
+  color: var(--color-accent);
+}
+
+.element-technical-details dl {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: 10px 18px;
+  margin: 10px 0 0;
   padding: 12px;
+  background: var(--color-bg-subtle);
+  border: 1px solid var(--color-border-subtle);
   border-radius: 8px;
+}
+
+.element-technical-details dl > div {
+  min-width: 0;
+}
+
+.element-technical-details dt {
+  margin-bottom: 2px;
+  color: var(--color-text-tertiary);
+  font-size: 10px;
+}
+
+.element-technical-details dd {
+  margin: 0;
+  color: var(--color-text-secondary);
+  font-size: 11px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.element-translate {
+  flex: 0 0 auto;
+  margin-left: auto;
 }
 
 .element-translation {
@@ -934,6 +1302,17 @@ watch(
   .reader-head,
   .reader-toolbar {
     padding: 15px;
+  }
+
+  .pdf-reader-frame {
+    height: calc(100dvh - 72px);
+    min-height: 560px;
+  }
+
+  .pdf-reader-state,
+  .pdf-reader-error {
+    min-height: 280px;
+    padding: 24px 18px;
   }
 
   .context-column {

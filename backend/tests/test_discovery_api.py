@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import hashlib
+from datetime import datetime, timedelta, timezone
+from email.utils import format_datetime
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -622,3 +625,94 @@ def test_recommendations_distinguish_external_and_local_sources(
     assert data["local_recommendations"][0]["origin"] == "local_library"
     assert data["local_recommendations"][0]["paper_id"] == paper_id
     assert data["local_rag_status"] == "available"
+
+
+def test_parse_retry_after_supports_seconds_http_date_and_missing():
+    now = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
+
+    assert arxiv_service._parse_retry_after("17", now=now) == 17.0
+    assert arxiv_service._parse_retry_after(
+        format_datetime(now + timedelta(seconds=42), usegmt=True),
+        now=now,
+    ) == pytest.approx(42.0)
+    assert arxiv_service._parse_retry_after(None, now=now) is None
+    assert arxiv_service._parse_retry_after("not-a-date", now=now) is None
+
+
+@pytest.mark.parametrize(
+    ("headers", "expected_seconds"),
+    [
+        ({"Retry-After": "10"}, 10.0),
+        ({}, 60.0),
+    ],
+)
+def test_arxiv_429_sets_cooldown_for_next_request(
+    monkeypatch,
+    headers,
+    expected_seconds,
+):
+    clock = {"now": 100.0}
+    sleeps: list[float] = []
+
+    def sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        clock["now"] += seconds
+
+    monkeypatch.setattr(
+        arxiv_service,
+        "time",
+        SimpleNamespace(
+            monotonic=lambda: clock["now"],
+            sleep=sleep,
+        ),
+    )
+    monkeypatch.setattr(
+        arxiv_service,
+        "_last_arxiv_request_at",
+        0.0,
+    )
+    monkeypatch.setattr(
+        arxiv_service,
+        "_next_arxiv_request_allowed_at",
+        0.0,
+    )
+
+    class FakeClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def get(self, *_args, **_kwargs):
+            return SimpleNamespace(
+                status_code=429,
+                headers=headers,
+            )
+
+    monkeypatch.setattr(
+        arxiv_service.httpx,
+        "Client",
+        FakeClient,
+    )
+
+    with pytest.raises(AppError) as captured:
+        arxiv_service._fetch_atom({"search_query": "test"})
+
+    assert captured.value.code == "ARXIV_RATE_LIMITED"
+    assert captured.value.details["retry_after"] == headers.get(
+        "Retry-After"
+    )
+    assert (
+        captured.value.details["cooldown_seconds"]
+        == expected_seconds
+    )
+    assert clock["now"] == 100.0
+
+    arxiv_service._wait_for_rate_limit()
+
+    assert sleeps == [expected_seconds]
+    assert clock["now"] == 100.0 + expected_seconds

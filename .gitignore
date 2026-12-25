@@ -48,3 +48,12 @@ maintenance/**/logs/
 maintenance/**/*.tmp
 maintenance/**/*.bak
 maintenance/**/*.partial
+
+# Local runtime backups and copied datasets
+backend/data_backup/
+backend/data/*.bak
+backend/data/*.backup
+
+# Generated submission previews
+maintenance/submission-build/preview/
+maintenance/submission-build/preview-expanded/

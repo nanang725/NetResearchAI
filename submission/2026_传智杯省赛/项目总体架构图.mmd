@@ -1,0 +1,28 @@
+flowchart TB
+  User["参赛者 / 科研用户"] --> UI["Vue 3 + TypeScript + Element Plus"]
+  UI --> API["FastAPI REST API"]
+
+  API --> Paper["论文管理与导入服务"]
+  API --> Retrieval["BM25 + BGE-M3 + RRF 检索"]
+  API --> Review["多文献综述"]
+  API --> Discovery["arXiv 文献发现与每日推荐"]
+  API --> Agent["Research Agent Planner / Executor / Worker"]
+  API --> KG["科研知识图谱"]
+
+  Paper --> PDF["PyMuPDF 解析 + 可选 Tesseract OCR"]
+  PDF --> SQLite["SQLite：论文、页面、Chunk、任务、引用、Agent、图谱"]
+  Paper --> Store["PDF 文件存储"]
+  PDF --> Chroma["Chroma：Chunk 向量"]
+
+  Retrieval --> SQLite
+  Retrieval --> Chroma
+  Review --> Retrieval
+  Review --> LLM["OpenAI-compatible 外部大模型 API"]
+  Retrieval --> LLM
+  Agent --> LLM
+  Agent --> Retrieval
+  Agent --> Review
+  Agent --> KG
+  KG --> SQLite
+  KG --> Evidence["论文 ID + 页码 + Chunk + 证据文本"]
+  Evidence --> SQLite

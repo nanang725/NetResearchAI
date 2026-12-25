@@ -22,7 +22,9 @@ from app.models.research_agent import (
 )
 from app.schemas.research_agent import (
     AgentBudgetRequest,
+    PlannedNode,
     ReportModelOutput,
+    ReportSection,
     SourceCandidate,
     ValidatedPlan,
 )
@@ -51,6 +53,12 @@ from app.services.research_agent.bindings import (
     BindingResolutionError,
     resolve_node_input,
 )
+from app.services.research_agent.semantic_relevance import (
+    annotate_unassessed_search_results,
+    assess_search_results,
+    merge_relevance_status,
+    source_relevance_key,
+)
 from app.services.research_agent.worker import (
     LeaseHeartbeat,
     LeaseLostError,
@@ -64,7 +72,30 @@ NODE_INPUT_ARTIFACT = "node_input"
 NODE_OUTPUT_ARTIFACT = "node_output"
 NODE_ERROR_ARTIFACT = "node_error"
 STRATEGY_DECISION_ARTIFACT = "strategy_decision"
+EVIDENCE_RELEVANCE_ARTIFACT = "evidence_relevance"
 LLM_REPORT_RESERVED_CALLS = 1
+
+_SEMANTIC_ASSESSMENT_PURPOSES = {
+    "search_local_papers": "claim_evidence",
+    "search_arxiv": "claim_evidence",
+    "compare_papers": "claim_evidence",
+    "analyze_paper_evidence": "claim_evidence",
+    "explore_knowledge_graph": "graph_structure",
+    "compare_knowledge_methods": "graph_structure",
+    "find_knowledge_path": "graph_structure",
+    "explore_research_gaps": "graph_structure",
+}
+
+_PAPER_DEPENDENT_TOOLS = {
+    "analyze_paper_evidence",
+    "get_paper_structure",
+    "generate_research_outline",
+    "get_verifiable_references",
+    "explore_knowledge_graph",
+    "compare_knowledge_methods",
+    "find_knowledge_path",
+    "explore_research_gaps",
+}
 
 
 class ReportGenerationError(RuntimeError):
@@ -175,6 +206,7 @@ def _store_strategy_decision(
     reason: str,
     fallback_tool: str | None = None,
     error_category: str | None = None,
+    details: dict[str, Any] | None = None,
 ) -> None:
     _store_node_artifact(
         db,
@@ -188,6 +220,7 @@ def _store_strategy_decision(
             "reason": reason,
             "fallback_tool": fallback_tool,
             "error_category": error_category,
+            "details": details or {},
         },
     )
 
@@ -261,7 +294,253 @@ def _summarize_tool_result(result: dict[str, Any]) -> dict[str, Any]:
         summary["outline_section_count"] = len(
             result["outline"].get("sections", [])
         )
+    relevance = result.get("relevance_summary")
+    if isinstance(relevance, dict):
+        summary["relevance"] = relevance
     return summary
+
+
+def _llm_context_fields() -> dict[str, Any]:
+    try:
+        settings = get_settings()
+        if not getattr(settings, "llm_api_key", ""):
+            return {}
+        return {
+            "llm_client": get_llm_client(),
+            "llm_model_name": getattr(
+                settings,
+                "llm_model_name",
+                "deepseek-chat",
+            ),
+        }
+    except Exception:
+        return {}
+
+
+def _assess_search_result(
+    db: Session,
+    run: ResearchAgentRun,
+    node: ResearchAgentNode,
+    arguments: dict[str, Any],
+    result: dict[str, Any],
+    *,
+    evidence_purpose: str = "claim_evidence",
+) -> dict[str, Any]:
+    settings = get_settings()
+    query = str(arguments.get("query") or result.get("query") or "")
+    research_question = (
+        run.research_question
+        or run.topic
+        or query
+    )
+    if getattr(settings, "llm_api_key", ""):
+        try:
+            client = get_llm_client()
+            model_name = getattr(
+                settings,
+                "llm_model_name",
+                "deepseek-chat",
+            )
+            enriched, audit = assess_search_results(
+                result,
+                query=query,
+                research_question=research_question,
+                client=client,
+                model_name=model_name,
+                consume_llm_call=_dynamic_llm_call_consumer(db, run),
+                evidence_purpose=evidence_purpose,
+            )
+        except Exception as exc:
+            enriched, audit = annotate_unassessed_search_results(
+                result,
+                method="deepseek_batch",
+                reason="语义相关性服务不可用，候选保留为不确定状态。",
+                attempted=True,
+                relevance_status="uncertain",
+                evidence_purpose=evidence_purpose,
+                diagnostics=[
+                    {
+                        "stage": "candidate_relevance",
+                        "failure_kind": classify_llm_exception(exc),
+                        "error_type": type(exc).__name__,
+                    }
+                ],
+            )
+    else:
+        enriched, audit = annotate_unassessed_search_results(
+            result,
+            method="not_configured",
+            reason=(
+                "当前未配置语义相关性模型；Chunk 已通过本地真实性校验，"
+                "但尚未判断其研究相关性。"
+            ),
+            attempted=False,
+            evidence_purpose=evidence_purpose,
+        )
+    audit = {
+        "node_id": node.id,
+        "node_key": node.node_key,
+        **audit,
+    }
+    _store_node_artifact(
+        db,
+        run_id=run.id,
+        artifact_type=EVIDENCE_RELEVANCE_ARTIFACT,
+        payload=audit,
+        valid_source_count=len(result.get("sources", [])),
+    )
+    return enriched
+
+
+def _search_result_has_zero_effective_evidence(
+    result: dict[str, Any] | None,
+) -> bool:
+    if not isinstance(result, dict):
+        return False
+    relevance_summary = result.get("relevance_summary")
+    if (
+        isinstance(relevance_summary, dict)
+        and relevance_summary.get("method") == "deepseek_batch"
+    ):
+        counts = relevance_summary.get("counts")
+        if not isinstance(counts, dict):
+            counts = relevance_summary
+        if "direct" in counts:
+            direct = int(counts.get("direct") or 0)
+            partial = int(counts.get("partial") or 0)
+            return direct + partial == 0
+    return int(result.get("result_count") or 0) == 0
+
+
+def _load_relevance_audits(
+    db: Session,
+    run_id: str,
+) -> list[dict[str, Any]]:
+    rows = (
+        db.query(ResearchAgentArtifact)
+        .filter(
+            ResearchAgentArtifact.run_id == run_id,
+            ResearchAgentArtifact.artifact_type
+            == EVIDENCE_RELEVANCE_ARTIFACT,
+        )
+        .order_by(ResearchAgentArtifact.created_at.asc())
+        .all()
+    )
+    return [
+        payload
+        for row in rows
+        if isinstance(
+            payload := _json_load(row.content_json, {}),
+            dict,
+        )
+    ]
+
+
+def _load_relevance_index(
+    db: Session,
+    run_id: str,
+) -> dict[str, dict[str, Any]]:
+    index: dict[str, dict[str, Any]] = {}
+    for audit in _load_relevance_audits(db, run_id):
+        for item in audit.get("items", []):
+            if not isinstance(item, dict):
+                continue
+            key = str(item.get("source_key") or "")
+            status = item.get("status")
+            if not key or status not in {
+                "direct",
+                "partial",
+                "uncertain",
+                "irrelevant",
+                "unassessed",
+            }:
+                continue
+            existing = index.get(key, {})
+            merged_status = merge_relevance_status(
+                existing.get("status"),
+                status,
+            )
+            index[key] = {
+                **existing,
+                "status": merged_status,
+                "reason": (
+                    item.get("reason")
+                    if status == merged_status
+                    else existing.get("reason")
+                ),
+                "method": item.get("method") or existing.get("method"),
+            }
+    return index
+
+
+def _direct_paper_ids(
+    index: dict[str, dict[str, Any]],
+    *,
+    requested: list[int] | None = None,
+) -> list[int]:
+    requested_set = set(requested) if requested is not None else None
+    result: list[int] = []
+    for key, value in index.items():
+        if value.get("status") != "direct" or not key.startswith("local:"):
+            continue
+        try:
+            paper_id = int(key.split(":", 2)[1])
+        except (IndexError, ValueError):
+            continue
+        if requested_set is not None and paper_id not in requested_set:
+            continue
+        if paper_id not in result:
+            result.append(paper_id)
+    return result
+
+
+def _restrict_compare_arguments(
+    db: Session,
+    run_id: str,
+    arguments: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    audits = [
+        audit
+        for audit in _load_relevance_audits(db, run_id)
+        if audit.get("method") == "deepseek_batch"
+    ]
+    if not audits:
+        return arguments, {
+            "applied": False,
+            "reason": "semantic_assessment_not_configured",
+        }
+    index = _load_relevance_index(db, run_id)
+    known_papers: set[int] = set()
+    for key in index:
+        if not key.startswith("local:"):
+            continue
+        try:
+            known_papers.add(int(key.split(":", 2)[1]))
+        except (IndexError, ValueError):
+            continue
+    requested = [
+        int(item)
+        for item in arguments.get("paper_ids", [])
+        if isinstance(item, int) and not isinstance(item, bool)
+    ]
+    if not known_papers.intersection(requested):
+        return arguments, {
+            "applied": False,
+            "reason": "requested_papers_not_in_semantic_assessment",
+        }
+    direct = _direct_paper_ids(index, requested=requested)
+    metadata = {
+        "applied": True,
+        "reason": "retain_only_directly_relevant_papers",
+        "original_paper_ids": requested,
+        "filtered_paper_ids": direct,
+        "sufficient_for_comparison": len(direct) >= 2,
+    }
+    if len(direct) >= 2:
+        filtered = dict(arguments)
+        filtered["paper_ids"] = direct[:5]
+        return filtered, metadata
+    return arguments, metadata
 
 
 def _evidence_error(
@@ -521,36 +800,171 @@ def persist_plan_nodes(
     plan: ValidatedPlan,
     *,
     new_node_ids: set[str] | None = None,
+    reused_node_slots: dict[str, str] | None = None,
 ) -> None:
-    existing_keys = {
-        row.node_key
+    existing_rows = {
+        row.node_key: row
         for row in (
-            db.query(ResearchAgentNode.node_key)
+            db.query(ResearchAgentNode)
             .filter(ResearchAgentNode.run_id == run.id)
             .all()
         )
     }
+    reused_node_slots = reused_node_slots or {}
     for node in plan.nodes:
         if new_node_ids is not None and node.id not in new_node_ids:
             continue
-        if node.id in existing_keys:
+        reused_slot_key = reused_node_slots.get(node.id)
+        if (
+            reused_slot_key is not None
+            and reused_slot_key in existing_rows
+        ):
+            row = existing_rows[reused_slot_key]
+            row.node_key = node.id
+            row.node_type = "tool"
+            row.dependencies_json = _json_dump(node.depends_on)
+            row.tool_name = node.tool_name
+            row.input_json = _json_dump(node.arguments)
+            row.output_summary_json = None
+            row.reason = node.reason
+            row.completion_condition = node.completion_condition
+            row.status = "pending"
+            row.retry_count = 0
+            row.retry_limit = node.retry_limit
+            row.error_message = None
+            row.started_at = None
+            row.completed_at = None
+            existing_rows[node.id] = row
             continue
-        db.add(
-            ResearchAgentNode(
-                run_id=run.id,
-                node_key=node.id,
-                node_type="tool",
-                dependencies_json=_json_dump(node.depends_on),
-                tool_name=node.tool_name,
-                input_json=_json_dump(node.arguments),
-                reason=node.reason,
-                completion_condition=node.completion_condition,
-                retry_limit=node.retry_limit,
-                status="pending",
-            )
+        if node.id in existing_rows:
+            continue
+        row = ResearchAgentNode(
+            run_id=run.id,
+            node_key=node.id,
+            node_type="tool",
+            dependencies_json=_json_dump(node.depends_on),
+            tool_name=node.tool_name,
+            input_json=_json_dump(node.arguments),
+            reason=node.reason,
+            completion_condition=node.completion_condition,
+            retry_limit=node.retry_limit,
+            status="pending",
         )
+        db.add(row)
+        existing_rows[node.id] = row
     run.plan_json = _json_dump(_plan_payload(plan))
     run.plan_version = plan.version
+
+
+def _select_replan_reuse_slots(
+    run: ResearchAgentRun,
+    plan: ValidatedPlan,
+    budget: AgentBudgetRequest,
+) -> list[str]:
+    needed = max(0, len(plan.nodes) + 1 - budget.max_nodes)
+    if needed == 0:
+        return []
+    plan_ids = [node.id for node in plan.nodes]
+    plan_order = {
+        node_id: index
+        for index, node_id in enumerate(plan_ids)
+    }
+    dependencies_by_node = {
+        node.id: set(node.depends_on)
+        for node in plan.nodes
+    }
+    candidates = [
+        node.node_key
+        for node in run.nodes
+        if node.status == "skipped"
+        and node.node_key in plan_order
+    ]
+    candidates.sort(
+        key=lambda node_id: (
+            sum(
+                node_id in dependencies
+                for dependencies in dependencies_by_node.values()
+            ),
+            -plan_order[node_id],
+        )
+    )
+    return candidates[:needed]
+
+
+def _store_replan_decision(
+    db: Session,
+    run: ResearchAgentRun,
+    old_plan: ValidatedPlan,
+    *,
+    accepted: bool,
+    new_plan_version: int | None,
+    reason: str,
+    planner_source: str,
+    added_nodes: list[str],
+    reused_node_ids: list[str],
+    decision: dict[str, Any] | None,
+    error_category: str | None = None,
+    zero_evidence_trigger: bool = False,
+) -> None:
+    decision = decision or {}
+    _store_node_artifact(
+        db,
+        run_id=run.id,
+        artifact_type="replan_decision",
+        payload={
+            "trigger": "search_result",
+            "zero_evidence_trigger": zero_evidence_trigger,
+            "old_plan_version": old_plan.version,
+            "new_plan_version": new_plan_version,
+            "reason": reason,
+            "planner_source": planner_source,
+            "added_nodes": sorted(added_nodes),
+            "accepted": accepted,
+            "error_category": error_category,
+            "external_search_requested": bool(
+                decision.get("external_search_requested")
+            ),
+            "external_search_triggered": bool(
+                accepted
+                and decision.get("external_search_requested")
+            ),
+            "external_search_query": decision.get(
+                "external_search_query"
+            ),
+            "reused_node_ids": reused_node_ids,
+            "remaining_tool_calls": (
+                run.max_tool_calls - run.tool_calls_used
+            ),
+            "remaining_arxiv_requests": (
+                run.max_arxiv_requests - run.arxiv_requests_used
+            ),
+            "remaining_llm_calls": (
+                run.max_llm_calls - run.llm_calls_used
+            ),
+        },
+    )
+
+
+def _zero_evidence_replan_used(
+    db: Session,
+    run_id: str,
+) -> bool:
+    rows = (
+        db.query(ResearchAgentArtifact)
+        .filter(
+            ResearchAgentArtifact.run_id == run_id,
+            ResearchAgentArtifact.artifact_type == "replan_decision",
+        )
+        .all()
+    )
+    for row in rows:
+        payload = _json_load(row.content_json, {})
+        if (
+            isinstance(payload, dict)
+            and payload.get("zero_evidence_trigger") is True
+        ):
+            return True
+    return False
 
 
 def _is_cancel_requested(
@@ -676,8 +1090,203 @@ def _mark_dependency_blocked_nodes(
     return blocked
 
 
-def _report_sources(db: Session, run_id: str) -> list[ResearchAgentEvidence]:
+def _evidence_source_key(item: Any) -> str:
+    if isinstance(item, dict):
+        return source_relevance_key(item)
+    if item.source_type == "local_full_text":
+        return f"local:{item.paper_id}:{item.chunk_id}"
+    if item.source_type == "external_arxiv_abstract":
+        return f"external:{item.arxiv_id}"
     return (
+        f"{item.source_type}:{item.paper_id}:"
+        f"{item.chunk_id}:{item.arxiv_id}"
+    )
+
+
+def _evidence_purpose_for_tool(tool_name: str | None) -> str:
+    if tool_name in {
+        "search_local_papers",
+        "search_arxiv",
+        "compare_papers",
+        "analyze_paper_evidence",
+    }:
+        return "claim_evidence"
+    if tool_name == "get_verifiable_references":
+        return "reference_metadata"
+    if tool_name in {
+        "explore_knowledge_graph",
+        "compare_knowledge_methods",
+        "find_knowledge_path",
+        "explore_research_gaps",
+    }:
+        return "graph_structure"
+    return "navigation_aid"
+
+
+def _load_source_occurrences(
+    db: Session,
+    run_id: str,
+) -> dict[str, list[dict[str, Any]]]:
+    occurrences: dict[str, list[dict[str, Any]]] = {}
+    rows = (
+        db.query(ResearchAgentArtifact)
+        .filter(
+            ResearchAgentArtifact.run_id == run_id,
+            ResearchAgentArtifact.artifact_type == NODE_OUTPUT_ARTIFACT,
+        )
+        .order_by(ResearchAgentArtifact.created_at.asc())
+        .all()
+    )
+    for row in rows:
+        payload = _json_load(row.content_json, {})
+        if not isinstance(payload, dict):
+            continue
+        output = payload.get("output")
+        if not isinstance(output, dict):
+            continue
+        tool_name = payload.get("tool_name")
+        for source in output.get("sources", []):
+            if not isinstance(source, dict):
+                continue
+            key = _evidence_source_key(source)
+            purpose = source.get("evidence_purpose")
+            if purpose not in {
+                "claim_evidence",
+                "reference_metadata",
+                "graph_structure",
+                "navigation_aid",
+            }:
+                purpose = _evidence_purpose_for_tool(tool_name)
+            occurrences.setdefault(key, []).append(
+                {
+                    "evidence_purpose": purpose,
+                    "relevance_status": (
+                        source.get("relevance_status")
+                        or "unassessed"
+                    ),
+                    "report_eligible": bool(
+                        source.get("report_eligible")
+                    ),
+                    "tool_name": tool_name,
+                    "node_key": payload.get("node_key"),
+                }
+            )
+    return occurrences
+
+
+def _build_evidence_quality(
+    db: Session,
+    run_id: str,
+    evidence: list[ResearchAgentEvidence],
+) -> dict[str, dict[str, Any]]:
+    relevance = _load_relevance_index(db, run_id)
+    occurrences = _load_source_occurrences(db, run_id)
+    details: dict[str, dict[str, Any]] = {}
+    purpose_priority = {
+        "claim_evidence": 4,
+        "graph_structure": 3,
+        "reference_metadata": 2,
+        "navigation_aid": 1,
+    }
+    for item in evidence:
+        key = _evidence_source_key(item)
+        occurrence_rows = occurrences.get(key, [])
+        purposes = list(
+            dict.fromkeys(
+                occurrence["evidence_purpose"]
+                for occurrence in occurrence_rows
+            )
+        )
+        claim_occurrences = [
+            occurrence
+            for occurrence in occurrence_rows
+            if occurrence["evidence_purpose"] == "claim_evidence"
+        ]
+        if claim_occurrences:
+            primary_purpose = "claim_evidence"
+            relevance_rows = claim_occurrences
+        elif purposes:
+            primary_purpose = max(
+                purposes,
+                key=lambda value: purpose_priority[value],
+            )
+            relevance_rows = occurrence_rows
+        else:
+            primary_purpose = _evidence_purpose_for_tool(
+                item.tool_call.tool_name
+                if item.tool_call is not None
+                else None
+            )
+            relevance_rows = []
+        judgment = relevance.get(key, {})
+        relevance_status = (
+            judgment.get("status")
+            if not relevance_rows
+            else None
+        )
+        for occurrence in relevance_rows:
+            occurrence_status = occurrence.get(
+                "relevance_status",
+                "unassessed",
+            )
+            relevance_status = merge_relevance_status(
+                relevance_status,
+                occurrence_status,
+            )
+        relevance_status = relevance_status or "unassessed"
+        source_integrity = "valid" if item.is_valid else "invalid"
+        report_eligible = (
+            source_integrity == "valid"
+            and primary_purpose == "claim_evidence"
+            and relevance_status in {"direct", "partial"}
+            and any(
+                occurrence.get("relevance_status")
+                in {"direct", "partial"}
+                for occurrence in claim_occurrences
+            )
+        )
+        if source_integrity == "invalid":
+            evidence_status = "invalid"
+        elif primary_purpose == "reference_metadata":
+            evidence_status = "reference_metadata"
+        elif primary_purpose == "graph_structure":
+            evidence_status = "graph_structure"
+        elif primary_purpose == "navigation_aid":
+            evidence_status = "navigation_aid"
+        elif relevance_status == "direct":
+            evidence_status = (
+                "partial"
+                if item.source_type == "external_arxiv_abstract"
+                else "verified"
+            )
+        elif relevance_status == "partial":
+            evidence_status = "partial"
+        elif relevance_status == "irrelevant":
+            evidence_status = "excluded"
+        elif relevance_status == "uncertain":
+            evidence_status = "uncertain"
+        else:
+            evidence_status = "unassessed"
+        details[key] = {
+            "evidence_status": evidence_status,
+            "source_integrity": source_integrity,
+            "relevance_status": relevance_status,
+            "relevance_reason": judgment.get("reason"),
+            "relevance_method": judgment.get("method"),
+            "evidence_purpose": primary_purpose,
+            "evidence_purposes": purposes or [primary_purpose],
+            "report_eligible": report_eligible,
+        }
+    return details
+
+
+def _report_sources(
+    db: Session,
+    run_id: str,
+    *,
+    quality: dict[str, dict[str, Any]] | None = None,
+) -> list[ResearchAgentEvidence]:
+    evidence = (
         db.query(ResearchAgentEvidence)
         .filter(
             ResearchAgentEvidence.run_id == run_id,
@@ -686,6 +1295,12 @@ def _report_sources(db: Session, run_id: str) -> list[ResearchAgentEvidence]:
         .order_by(ResearchAgentEvidence.created_at.asc())
         .all()
     )
+    quality = quality or _build_evidence_quality(db, run_id, evidence)
+    return [
+        item
+        for item in evidence
+        if quality[_evidence_source_key(item)]["report_eligible"]
+    ]
 
 
 def _source_label(evidence: ResearchAgentEvidence) -> str:
@@ -704,35 +1319,116 @@ def _source_label(evidence: ResearchAgentEvidence) -> str:
 def _fallback_report(
     run: ResearchAgentRun,
     evidence: list[ResearchAgentEvidence],
+    quality: dict[str, dict[str, Any]] | None = None,
 ) -> ReportModelOutput:
+    quality = quality or {}
     local_count = sum(
         item.source_type == "local_full_text" for item in evidence
     )
     external_count = sum(
         item.source_type == "external_arxiv_abstract" for item in evidence
     )
-    sections = []
-    for index, item in enumerate(evidence[:12], start=1):
-        sections.append(
-            {
-                "heading": f"证据 {index}：{item.title or '未命名来源'}",
-                "content": (
-                    f"{item.excerpt}\n\n来源：{_source_label(item)}。"
-                ),
-                "citation_ids": [f"S{index}"],
-            }
+    verified_count = sum(
+        quality.get(_evidence_source_key(item), {}).get(
+            "evidence_status",
+            "partial",
         )
+        == "verified"
+        for item in evidence
+    )
+    partial_count = len(evidence) - verified_count
+    grouped: dict[str, list[tuple[int, ResearchAgentEvidence]]] = {}
+    for index, item in enumerate(evidence, start=1):
+        key = (
+            f"paper:{item.paper_id}"
+            if item.source_type == "local_full_text"
+            else f"external:{item.arxiv_id}"
+        )
+        grouped.setdefault(key, []).append((index, item))
+
+    sections: list[ReportSection] = []
+    for group in list(grouped.values())[:12]:
+        title = group[0][1].title or "未命名来源"
+        contents = []
+        citation_ids = []
+        statuses = []
+        for index, item in group:
+            citation_id = f"S{index}"
+            citation_ids.append(citation_id)
+            status = quality.get(
+                _evidence_source_key(item),
+                {},
+            ).get("evidence_status", "partial")
+            statuses.append(status)
+            contents.append(
+                f"[{citation_id}] {item.excerpt}\n"
+                f"定位：{_source_label(item)}"
+            )
+        evidence_status = (
+            "verified"
+            if statuses and all(status == "verified" for status in statuses)
+            else "partial"
+        )
+        sections.append(
+            ReportSection(
+                heading=f"论文证据：{title}"[:300],
+                content="\n\n".join(contents)[:12000],
+                citation_ids=citation_ids,
+                claim_kind="paper_evidence",
+                evidence_status=evidence_status,
+            )
+        )
+
+    if not sections:
+        failed_nodes = [
+            f"{node.node_key}（{node.error_message or node.status}）"
+            for node in run.nodes
+            if node.status in {"failed", "skipped", "blocked"}
+        ]
+        sections = [
+            ReportSection(
+                heading="证据状态：缺少可用研究结论",
+                content=(
+                    "当前没有同时满足来源真实性、claim_evidence 用途和"
+                    "直接/部分相关性准入的证据，因此系统不能给出主题性"
+                    "研究结论。本报告不会用模型常识或标题相似度补写"
+                    "论文观点。"
+                ),
+                citation_ids=[],
+                claim_kind="scope_explanation",
+                evidence_status="missing",
+            ),
+            ReportSection(
+                heading="已执行的研究路径",
+                content=(
+                    "未能完成的分析或检索节点："
+                    + (
+                        "；".join(failed_nodes)
+                        if failed_nodes
+                        else "无可用结果"
+                    )
+                    + "。后续应补充直接相关的本地全文后再生成研究结论。"
+                ),
+                citation_ids=[],
+                claim_kind="scope_explanation",
+                evidence_status="missing",
+            ),
+        ]
+
     return ReportModelOutput(
         title=f"研究报告：{run.topic or run.goal[:120]}",
         executive_summary=(
-            f"本报告仅基于本次 Agent 运行中通过运行时校验的 {len(evidence)} 条来源"
-            f"生成，其中本地全文 {local_count} 条、arXiv 摘要 {external_count} 条。"
-            "外部摘要不提供全文页码或 Chunk 证据。"
+            f"本报告基于运行时校验后保留的 {len(evidence)} 条来源生成："
+            f"已验证 {verified_count} 条、部分证据 {partial_count} 条；"
+            f"其中本地全文 {local_count} 条、arXiv 摘要 {external_count} 条。"
+            "本降级模式按论文整理原始证据，不用生成模型补写未出现的"
+            "方法、结论或因果关系；arXiv 摘要不提供全文页码或 Chunk 证据。"
         ),
         sections=sections,
         limitations=(
             "报告没有使用未检索到的知识补写论文事实。"
-            "arXiv 来源仅作外部摘要证据；若本地证据不足，相关结论仍需回到全文核验。"
+            "部分证据表示来源真实可定位，但语义相关性尚未确认或仅获得"
+            "有限上下文；它们不能冒充已验证的核心结论。"
         ),
     )
 
@@ -740,7 +1436,20 @@ def _fallback_report(
 def _report_markdown(
     report: ReportModelOutput,
     evidence: list[ResearchAgentEvidence],
+    quality: dict[str, dict[str, Any]] | None = None,
+    evidence_audit: dict[str, Any] | None = None,
 ) -> str:
+    quality = quality or {}
+    claim_labels = {
+        "paper_evidence": "论文证据",
+        "agent_synthesis": "Agent 归纳",
+        "scope_explanation": "范围说明",
+    }
+    status_labels = {
+        "verified": "已验证",
+        "partial": "部分证据",
+        "missing": "缺失证据",
+    }
     parts = [
         f"# {report.title}",
         "",
@@ -749,19 +1458,87 @@ def _report_markdown(
     ]
     for section in report.sections:
         citations = ", ".join(section.citation_ids)
+        citation_line = citations or "无（范围说明）"
         parts.extend(
             [
                 f"## {section.heading}",
                 "",
                 section.content,
                 "",
-                f"引用：{citations}",
+                (
+                    f"内容类型：{claim_labels[section.claim_kind]} ｜ "
+                    f"证据等级：{status_labels[section.evidence_status]} ｜ "
+                    f"引用：{citation_line}"
+                ),
                 "",
             ]
         )
     parts.extend(["## 证据来源", ""])
     for index, item in enumerate(evidence, start=1):
-        parts.append(f"- [S{index}] {_source_label(item)}")
+        status = quality.get(
+            _evidence_source_key(item),
+            {},
+        ).get("evidence_status", "partial")
+        relevance_status = quality.get(
+            _evidence_source_key(item),
+            {},
+        ).get("relevance_status", "uncertain")
+        parts.append(
+            f"- [S{index}] [证据等级：{status_labels.get(status, status)}；"
+            f"相关性：{relevance_status}] {_source_label(item)}"
+        )
+    quality_counts = {
+        status: sum(
+            value.get("evidence_status") == status
+            for value in quality.values()
+        )
+        for status in ("verified", "partial", "missing")
+    }
+    parts.extend(
+        [
+            "",
+            "## 证据质量说明",
+            "",
+            (
+                f"已验证 {quality_counts['verified']} 条，部分证据 "
+                f"{quality_counts['partial']} 条。已验证表示来源可定位且"
+                "语义判断为直接相关；部分证据表示来源已经通过本地真实性"
+                "校验，但语义相关性尚未确认或仅获得有限上下文。"
+            ),
+        ]
+    )
+    if evidence_audit:
+        parts.extend(
+            [
+                "",
+                "## 证据准入审计",
+                "",
+                (
+                    f"- 直接支持结论："
+                    f"{len(evidence_audit.get('direct_source_ids', []))} 条；"
+                    f"部分支持："
+                    f"{len(evidence_audit.get('partial_source_ids', []))} 条。"
+                ),
+                (
+                    f"- 尚未判断："
+                    f"{len(evidence_audit.get('unassessed_sources', []))} 条；"
+                    f"相关但判断不确定："
+                    f"{len(evidence_audit.get('uncertain_sources', []))} 条。"
+                ),
+                (
+                    f"- 已排除的无关来源："
+                    f"{len(evidence_audit.get('excluded_irrelevant_sources', []))} 条；"
+                    f"无效来源："
+                    f"{len(evidence_audit.get('invalid_sources', []))} 条。"
+                ),
+                (
+                    f"- 参考文献元数据辅助来源："
+                    f"{len(evidence_audit.get('reference_metadata_sources', []))} 条；"
+                    f"图谱结构辅助来源："
+                    f"{len(evidence_audit.get('graph_auxiliary_sources', []))} 条。"
+                ),
+            ]
+        )
     if report.limitations:
         parts.extend(["", "## 局限", "", report.limitations])
     return "\n".join(parts).strip() + "\n"
@@ -846,11 +1623,17 @@ def _llm_report_bounded(
     max_attempts: int,
     consume_llm_call: Callable[[], None],
     deadline: datetime | None = None,
+    evidence_quality: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[ReportModelOutput, list[dict[str, Any]]]:
+    evidence_quality = evidence_quality or {}
     source_text = "\n\n".join(
         (
             f"[S{index}] {_source_label(item)}\n"
             f"source_type: {item.source_type}\n"
+            f"evidence_status: "
+            f"{evidence_quality.get(_evidence_source_key(item), {}).get('evidence_status', 'partial')}\n"
+            f"relevance_status: "
+            f"{evidence_quality.get(_evidence_source_key(item), {}).get('relevance_status', 'uncertain')}\n"
             f"excerpt: {item.excerpt}"
         )
         for index, item in enumerate(evidence, start=1)
@@ -873,12 +1656,25 @@ def _llm_report_bounded(
                 f"Topic: {run.topic}\n"
                 f"Research question: {run.research_question}\n\n"
                 f"Available sources:\n{source_text}\n\n"
+                "Write for a beginner who may know nothing about the topic. "
+                "First explain core concepts using only the supplied sources, "
+                "then organize evidence by theme rather than by tool calls. "
+                "Explain common ground and differences across papers. Clearly "
+                "separate claims explicitly supported by papers "
+                "(claim_kind=paper_evidence), your own constrained organization "
+                "or inference (claim_kind=agent_synthesis), and report scope "
+                "(claim_kind=scope_explanation). State evidence limits and "
+                "evidence-grounded further directions. Do not turn missing "
+                "evidence into a finding.\n\n"
                 "Required structure:\n"
                 '{"title":"...","executive_summary":"...",'
                 '"sections":[{"heading":"...","content":"...",'
-                '"citation_ids":["S1"]}],"limitations":"..."}\n'
-                "Each factual section must cite at least one supplied "
-                "source ID."
+                '"citation_ids":["S1"],"claim_kind":"paper_evidence",'
+                '"evidence_status":"verified"}],"limitations":"..."}\n'
+                "Every paper_evidence or agent_synthesis section must cite "
+                "at least one supplied source ID. Only scope_explanation may "
+                "use an empty citation_ids list. Use partial honestly when "
+                "the cited source is partial or uncertain."
             ),
         },
     ]
@@ -945,7 +1741,10 @@ def _llm_report_bounded(
             cited: set[str] = set()
             for section in report.sections:
                 if not section.citation_ids:
-                    raise ValueError("Report section has no citations.")
+                    if section.claim_kind != "scope_explanation":
+                        raise ValueError(
+                            "Factual or synthesis report section has no citations."
+                        )
                 if any(
                     citation not in allowed
                     for citation in section.citation_ids
@@ -957,6 +1756,35 @@ def _llm_report_bounded(
             if not cited:
                 raise ValueError(
                     "Report did not cite an evidence source."
+                )
+            if evidence_quality:
+                status_by_id = {
+                    f"S{index}": evidence_quality.get(
+                        _evidence_source_key(item),
+                        {},
+                    ).get("evidence_status", "partial")
+                    for index, item in enumerate(evidence, start=1)
+                }
+                normalized_sections: list[ReportSection] = []
+                for section in report.sections:
+                    if not section.citation_ids:
+                        normalized_status = "missing"
+                    elif all(
+                        status_by_id.get(citation) == "verified"
+                        for citation in section.citation_ids
+                    ):
+                        normalized_status = "verified"
+                    else:
+                        normalized_status = "partial"
+                    normalized_sections.append(
+                        section.model_copy(
+                            update={
+                                "evidence_status": normalized_status,
+                            }
+                        )
+                    )
+                report = report.model_copy(
+                    update={"sections": normalized_sections}
                 )
             return report, diagnostics
         except (LLMJSONError, ValidationError) as exc:
@@ -1011,6 +1839,32 @@ def _llm_report_bounded(
                     error=exc,
                 )
             )
+            if attempt < max_attempts:
+                messages = [
+                    {
+                        "role": "system",
+                        "content": (
+                            "Repair the supplied report JSON. Remove unsupported "
+                            "claims or change them to a scope_explanation only "
+                            "when they do not assert a research finding. Never "
+                            "invent a citation, paper, page or result."
+                        ),
+                    },
+                    {
+                        "role": "user",
+                        "content": (
+                            "Allowed citation IDs: "
+                            f"{', '.join(sorted(allowed))}\n"
+                            "Every paper_evidence or agent_synthesis section "
+                            "must cite at least one allowed S-id. Return JSON "
+                            "matching this schema:\n"
+                            f"{schema_text}\n\n"
+                            "Invalid response:\n"
+                            f"{(content or '')[:30000]}"
+                        ),
+                    },
+                ]
+                continue
             raise ReportGenerationError(
                 "Final report citation validation failed.",
                 code="AGENT_REPORT_CITATION_ERROR",
@@ -1024,49 +1878,104 @@ def _llm_report_bounded(
     )
 
 
-def _finalize_run(db: Session, run: ResearchAgentRun) -> None:
+def _classified_source_payload(
+    item: ResearchAgentEvidence,
+    detail: dict[str, Any],
+) -> dict[str, Any]:
+    return {
+        "source_key": _evidence_source_key(item),
+        "source_type": item.source_type,
+        "paper_id": item.paper_id,
+        "page_number": item.page_number,
+        "chunk_id": item.chunk_id,
+        "arxiv_id": item.arxiv_id,
+        "title": item.title,
+        "source_integrity": detail["source_integrity"],
+        "relevance_status": detail["relevance_status"],
+        "relevance_reason": detail.get("relevance_reason"),
+        "relevance_method": detail.get("relevance_method"),
+        "evidence_purpose": detail["evidence_purpose"],
+        "evidence_purposes": detail["evidence_purposes"],
+        "report_eligible": detail["report_eligible"],
+    }
+
+
+def _finalize_run(
+    db: Session,
+    run: ResearchAgentRun,
+    *,
+    force_partial: bool = False,
+) -> None:
     db.refresh(run)
     if run.cancel_requested or run.status == "cancelled":
         _mark_cancelled(db, run)
         return
-    evidence = _report_sources(db, run.id)
-    if not evidence:
-        has_nonempty_output = False
-        for row in (
-            db.query(ResearchAgentArtifact)
-            .filter(
-                ResearchAgentArtifact.run_id == run.id,
-                ResearchAgentArtifact.artifact_type == NODE_OUTPUT_ARTIFACT,
-            )
-            .all()
-        ):
-            payload = _json_load(row.content_json, {})
-            output = payload.get("output", {})
-            data = output.get("data", {})
-            if (
-                isinstance(data, dict)
-                and isinstance(data.get("result_count"), int)
-                and data["result_count"] > 0
-            ):
-                has_nonempty_output = True
-                break
-        run.status = "partial" if has_nonempty_output else "failed"
-        run.error_message = (
-            "未获得通过运行时校验的有效来源；"
-            f"任务结束状态为 {run.status}。"
+    all_evidence = (
+        db.query(ResearchAgentEvidence)
+        .filter(
+            ResearchAgentEvidence.run_id == run.id,
         )
-        run.completed_at = _utcnow()
-        db.commit()
-        return
-
+        .order_by(ResearchAgentEvidence.created_at.asc())
+        .all()
+    )
+    quality = _build_evidence_quality(
+        db,
+        run.id,
+        all_evidence,
+    )
+    all_quality = quality
+    evidence = [
+        item
+        for item in all_evidence
+        if quality[_evidence_source_key(item)]["report_eligible"]
+    ]
+    single_paper_scope: set[int] = set()
+    for row in (
+        db.query(ResearchAgentArtifact)
+        .filter(
+            ResearchAgentArtifact.run_id == run.id,
+            ResearchAgentArtifact.artifact_type
+            == STRATEGY_DECISION_ARTIFACT,
+        )
+        .all()
+    ):
+        payload = _json_load(row.content_json, {})
+        if (
+            isinstance(payload, dict)
+            and payload.get("strategy") == "fallback_tool"
+            and payload.get("outcome") == "succeeded"
+            and payload.get("fallback_tool") == "analyze_paper_evidence"
+        ):
+            fallback_arguments = (
+                payload.get("details", {}).get("fallback_arguments", {})
+            )
+            paper_id = (
+                fallback_arguments.get("paper_id")
+                if isinstance(fallback_arguments, dict)
+                else None
+            )
+            if isinstance(paper_id, int) and not isinstance(paper_id, bool):
+                single_paper_scope.add(paper_id)
+    if single_paper_scope:
+        evidence = [
+            item
+            for item in evidence
+            if item.source_type == "local_full_text"
+            and item.paper_id in single_paper_scope
+        ]
+    quality = {
+        _evidence_source_key(item): quality[_evidence_source_key(item)]
+        for item in evidence
+    }
     report: ReportModelOutput | None = None
     report_generation_mode = "fallback"
     report_diagnostics: list[dict[str, Any]] = []
     report_attempts = 0
     settings = get_settings()
-    if settings.llm_api_key:
+    if evidence and getattr(settings, "llm_api_key", ""):
         remaining = max(0, run.max_llm_calls - run.llm_calls_used)
         if remaining:
+
             def consume_report_call() -> None:
                 nonlocal report_attempts
                 db.refresh(run)
@@ -1093,6 +2002,7 @@ def _finalize_run(db: Session, run: ResearchAgentRun) -> None:
                     max_attempts=min(2, remaining),
                     consume_llm_call=consume_report_call,
                     deadline=report_deadline,
+                    evidence_quality=quality,
                 )
                 report_generation_mode = "llm"
             except ReportGenerationError as exc:
@@ -1124,7 +2034,7 @@ def _finalize_run(db: Session, run: ResearchAgentRun) -> None:
                 }
             ]
     if report is None:
-        report = _fallback_report(run, evidence)
+        report = _fallback_report(run, evidence, quality)
     if report_diagnostics:
         db.add(
             ResearchAgentArtifact(
@@ -1142,7 +2052,6 @@ def _finalize_run(db: Session, run: ResearchAgentRun) -> None:
             )
         )
 
-    markdown = _report_markdown(report, evidence)
     source_payload = [
         {
             "source_id": f"S{index}",
@@ -1154,13 +2063,158 @@ def _finalize_run(db: Session, run: ResearchAgentRun) -> None:
             "title": item.title,
             "content_hash": item.content_hash,
             "source_url": item.source_url,
+            **quality[_evidence_source_key(item)],
         }
         for index, item in enumerate(evidence, start=1)
     ]
+    classified_sources = [
+        _classified_source_payload(
+            item,
+            all_quality[_evidence_source_key(item)],
+        )
+        for item in all_evidence
+    ]
+    unassessed_sources = [
+        payload
+        for payload in classified_sources
+        if payload["evidence_purpose"] == "claim_evidence"
+        and payload["relevance_status"] == "unassessed"
+        and payload["source_integrity"] == "valid"
+    ]
+    uncertain_sources = [
+        payload
+        for payload in classified_sources
+        if payload["evidence_purpose"] == "claim_evidence"
+        and payload["relevance_status"] == "uncertain"
+        and payload["source_integrity"] == "valid"
+    ]
+    excluded_irrelevant_sources = [
+        payload
+        for payload in classified_sources
+        if payload["evidence_purpose"] == "claim_evidence"
+        and payload["relevance_status"] == "irrelevant"
+        and payload["source_integrity"] == "valid"
+    ]
+    reference_metadata_sources = [
+        payload
+        for payload in classified_sources
+        if "reference_metadata" in payload["evidence_purposes"]
+    ]
+    graph_auxiliary_sources = [
+        payload
+        for payload in classified_sources
+        if "graph_structure" in payload["evidence_purposes"]
+    ]
+    invalid_sources = [
+        payload
+        for payload in classified_sources
+        if payload["source_integrity"] == "invalid"
+    ]
+    missing_evidence: list[dict[str, Any]] = []
+    for node in run.nodes:
+        if node.status in {"failed", "skipped", "blocked"}:
+            missing_evidence.append(
+                {
+                    "description": (
+                        f"节点 {node.node_key} 未提供结果："
+                        f"{node.error_message or node.status}"
+                    ),
+                    "node_key": node.node_key,
+                    "status": node.status,
+                }
+            )
+    if not any(
+        value["evidence_status"] == "verified"
+        for value in quality.values()
+    ):
+        missing_evidence.append(
+            {
+                "description": (
+                    "缺少同时通过本地来源校验与语义判断的直接相关全文证据。"
+                ),
+                "node_key": None,
+                "status": "missing",
+            }
+        )
+    if not evidence:
+        missing_evidence.append(
+            {
+                "description": (
+                    "没有任何来源同时满足真实性、claim_evidence 用途和"
+                    "直接/部分相关性要求，报告不能给出主题性研究结论。"
+                ),
+                "node_key": None,
+                "status": "missing",
+            }
+        )
+    if unassessed_sources:
+        missing_evidence.append(
+            {
+                "description": (
+                    f"{len(unassessed_sources)} 条来源尚未完成研究相关性判断，"
+                    "未作为研究结论证据。"
+                ),
+                "node_key": None,
+                "status": "unassessed",
+            }
+        )
+    if uncertain_sources:
+        missing_evidence.append(
+            {
+                "description": (
+                    f"{len(uncertain_sources)} 条来源的相关性判断仍不确定，"
+                    "未作为研究结论证据。"
+                ),
+                "node_key": None,
+                "status": "uncertain",
+            }
+        )
+    if excluded_irrelevant_sources:
+        missing_evidence.append(
+            {
+                "description": (
+                    f"{len(excluded_irrelevant_sources)} 条真实来源被判定为"
+                    "与研究问题无关，已排除出结论证据。"
+                ),
+                "node_key": None,
+                "status": "excluded",
+            }
+        )
+    evidence_quality = {
+        "direct_source_ids": [
+            payload["source_id"]
+            for payload in source_payload
+            if payload["evidence_status"] == "verified"
+        ],
+        "verified_source_ids": [
+            payload["source_id"]
+            for payload in source_payload
+            if payload["evidence_status"] == "verified"
+        ],
+        "partial_source_ids": [
+            payload["source_id"]
+            for payload in source_payload
+            if payload["evidence_status"] == "partial"
+        ],
+        "unassessed_sources": unassessed_sources,
+        "uncertain_sources": uncertain_sources,
+        "excluded_irrelevant_sources": excluded_irrelevant_sources,
+        "reference_metadata_sources": reference_metadata_sources,
+        "graph_auxiliary_sources": graph_auxiliary_sources,
+        "invalid_sources": invalid_sources,
+        "missing": missing_evidence,
+    }
+    markdown = _report_markdown(
+        report,
+        evidence,
+        quality,
+        evidence_quality,
+    )
     structured = {
         "report": report.model_dump(mode="json"),
         "markdown": markdown,
         "sources": source_payload,
+        "evidence_quality": evidence_quality,
         "plan_version": run.plan_version,
         "replan_count": run.replan_count,
         "generation_mode": report_generation_mode,
@@ -1181,15 +2235,386 @@ def _finalize_run(db: Session, run: ResearchAgentRun) -> None:
         node for node in run.nodes
         if node.status == "blocked"
     ]
-    if blocked_nodes:
+    has_nonempty_output = False
+    for row in (
+        db.query(ResearchAgentArtifact)
+        .filter(
+            ResearchAgentArtifact.run_id == run.id,
+            ResearchAgentArtifact.artifact_type == NODE_OUTPUT_ARTIFACT,
+        )
+        .all()
+    ):
+        payload = _json_load(row.content_json, {})
+        output = (
+            payload.get("output")
+            if isinstance(payload, dict)
+            else None
+        )
+        if (
+            isinstance(output, dict)
+            and isinstance(output.get("result_count"), int)
+            and output["result_count"] > 0
+        ):
+            has_nonempty_output = True
+            break
+    if force_partial and evidence:
+        run.status = "partial"
+    elif not evidence:
+        run.status = "partial" if has_nonempty_output else "failed"
+    elif blocked_nodes:
         run.status = "partial"
     elif warning_nodes or report_diagnostics:
         run.status = "completed_with_warnings"
     else:
         run.status = "completed"
-    run.error_message = None
+    if evidence:
+        run.error_message = None
+    elif not run.error_message:
+        run.error_message = (
+            "未获得同时满足来源真实性和研究相关性准入、可用于研究结论"
+            "的有效来源；"
+            "已生成明确标记缺失证据的"
+            f"降级报告，任务状态为 {run.status}。"
+        )
     run.completed_at = _utcnow()
     db.commit()
+
+
+def _replace_runtime_plan_node(
+    db: Session,
+    run: ResearchAgentRun,
+    node: ResearchAgentNode,
+    replacement: PlannedNode,
+    *,
+    reason: str,
+) -> None:
+    payload = _json_load(run.plan_json, {})
+    if not isinstance(payload, dict):
+        payload = {}
+    nodes = payload.get("nodes")
+    if not isinstance(nodes, list):
+        return
+    for index, item in enumerate(nodes):
+        if isinstance(item, dict) and item.get("id") == node.node_key:
+            nodes[index] = replacement.model_dump(mode="json")
+            break
+    old_version = max(
+        run.plan_version,
+        int(payload.get("version") or 0),
+    )
+    new_version = old_version + 1
+    payload["version"] = new_version
+    payload["nodes"] = nodes
+    run.plan_json = _json_dump(payload)
+    run.plan_version = new_version
+    _store_node_artifact(
+        db,
+        run_id=run.id,
+        artifact_type="plan_version",
+        payload={
+            "version": new_version,
+            "action": "adaptive_route",
+            "change_reason": reason,
+            "plan": payload,
+        },
+    )
+
+
+def _rewrite_compare_node_as_single_analysis(
+    db: Session,
+    run: ResearchAgentRun,
+    node: ResearchAgentNode,
+    *,
+    paper_id: int,
+    query: str,
+    direct_chunk_ids: list[int],
+) -> None:
+    dependencies = _json_load(node.dependencies_json, [])
+    topic = (
+        " ".join((run.topic or query or "单篇论文证据分析").split())[:200]
+    )
+    if len(topic) < 3:
+        topic = "单篇论文证据分析"
+    arguments = {
+        "paper_id": paper_id,
+        "topic": topic,
+        "focus_query": query[:300],
+        "research_question": (run.research_question or query)[:1000],
+        "include_future_work": True,
+        "evidence_chunk_ids": direct_chunk_ids[:20],
+    }
+    reason = (
+        f"语义相关性判断仅确认 paper_id={paper_id} 为直接相关资料，"
+        "因此不强制执行多论文综述，改用可追溯单篇证据分析。"
+    )
+    completion = (
+        "返回绑定真实论文、页码和 Chunk 的单篇分析；若模型失败，"
+        "则保留逐 Chunk 原文证据。"
+    )
+    replacement = PlannedNode(
+        id=node.node_key,
+        tool_name="analyze_paper_evidence",
+        arguments=arguments,
+        depends_on=dependencies,
+        reason=reason,
+        completion_condition=completion,
+        retry_limit=0,
+    )
+    node.tool_name = replacement.tool_name
+    node.input_json = _json_dump(replacement.arguments)
+    node.reason = replacement.reason
+    node.completion_condition = replacement.completion_condition
+    node.retry_limit = replacement.retry_limit
+    _replace_runtime_plan_node(
+        db,
+        run,
+        node,
+        replacement,
+        reason=reason,
+    )
+    _store_strategy_decision(
+        db,
+        run_id=run.id,
+        node=node,
+        strategy="semantic_route",
+        outcome="adapted",
+        reason=reason,
+        fallback_tool="analyze_paper_evidence",
+        details={
+            "direct_paper_ids": [paper_id],
+            "direct_chunk_ids": direct_chunk_ids,
+            "avoided_tool": "compare_papers",
+        },
+    )
+
+
+def _skip_pending_comparisons(
+    db: Session,
+    run: ResearchAgentRun,
+    *,
+    reason: str,
+    source_node_key: str,
+) -> None:
+    for candidate in run.nodes:
+        if (
+            candidate.status not in {"pending", "retry"}
+            or candidate.tool_name != "compare_papers"
+            or source_node_key
+            not in _json_load(candidate.dependencies_json, [])
+        ):
+            continue
+        candidate.status = "skipped"
+        candidate.completed_at = _utcnow()
+        candidate.error_message = reason
+        _store_strategy_decision(
+            db,
+            run_id=run.id,
+            node=candidate,
+            strategy="semantic_route",
+            outcome="skipped",
+            reason=reason,
+            details={
+                "avoided_tool": "compare_papers",
+                "source_node_key": source_node_key,
+            },
+        )
+    db.commit()
+
+
+def _relevant_output_key(output_key: str) -> str | None:
+    for prefix in ("data.", ""):
+        old_prefix = f"{prefix}result_paper_ids"
+        if (
+            output_key == old_prefix
+            or output_key.startswith(f"{old_prefix}.")
+        ):
+            return output_key.replace(
+                old_prefix,
+                f"{prefix}relevant_paper_ids",
+                1,
+            )
+    return None
+
+
+def _route_pending_paper_dependent_nodes(
+    db: Session,
+    run: ResearchAgentRun,
+    nodes: list[ResearchAgentNode],
+    *,
+    source_node_key: str,
+    direct_paper_ids: list[int],
+) -> None:
+    for node in nodes:
+        if (
+            node.status not in {"pending", "retry"}
+            or node.tool_name not in _PAPER_DEPENDENT_TOOLS
+        ):
+            continue
+        planned = _plan_node_for_run(run, node)
+        if planned is None:
+            continue
+        matching_bindings = {
+            name: binding
+            for name, binding in planned.input_bindings.items()
+            if binding.source_node_id == source_node_key
+            and _relevant_output_key(binding.output_key) is not None
+        }
+        if not matching_bindings:
+            continue
+        if not direct_paper_ids:
+            node.status = "skipped"
+            node.completed_at = _utcnow()
+            node.error_message = (
+                "语义相关性判断未确认直接相关论文，"
+                f"跳过依赖论文内容的节点 {node.tool_name}。"
+            )
+            _store_strategy_decision(
+                db,
+                run_id=run.id,
+                node=node,
+                strategy="semantic_route",
+                outcome="skipped",
+                reason=node.error_message,
+                details={
+                    "avoided_tool": node.tool_name,
+                    "source_node_key": source_node_key,
+                },
+            )
+            continue
+        bindings = dict(planned.input_bindings)
+        for name in matching_bindings:
+            binding = bindings[name]
+            relevant_key = _relevant_output_key(binding.output_key)
+            bindings[name] = binding.model_copy(
+                update={"output_key": relevant_key}
+            )
+        replacement = planned.model_copy(
+            update={"input_bindings": bindings}
+        )
+        _replace_runtime_plan_node(
+            db,
+            run,
+            node,
+            replacement,
+            reason=(
+                "将下游论文节点绑定到语义判断确认的 "
+                "relevant_paper_ids，避免使用未筛选论文。"
+            ),
+        )
+
+
+def _adapt_execution_to_relevance(
+    db: Session,
+    run: ResearchAgentRun,
+    *,
+    source_node: ResearchAgentNode,
+    result: dict[str, Any],
+    query: str,
+) -> None:
+    audits = [
+        audit
+        for audit in _load_relevance_audits(db, run.id)
+        if audit.get("node_key") == source_node.node_key
+    ]
+    if not audits:
+        return
+    audit = audits[-1]
+    comparable = [
+        node
+        for node in run.nodes
+        if node.status in {"pending", "retry"}
+        and node.tool_name == "compare_papers"
+        and source_node.node_key
+        in _json_load(node.dependencies_json, [])
+    ]
+    paper_dependent_nodes = [
+        node
+        for node in run.nodes
+        if node.status in {"pending", "retry"}
+        and node.tool_name in _PAPER_DEPENDENT_TOOLS
+        and source_node.node_key
+        in _json_load(node.dependencies_json, [])
+    ]
+    if not comparable and not paper_dependent_nodes:
+        return
+
+    direct_ids = [
+        int(source["paper_id"])
+        for source in result.get("sources", [])
+        if isinstance(source, dict)
+        and source.get("source_type") == "local_full_text"
+        and source.get("relevance_status") == "direct"
+        and isinstance(source.get("paper_id"), int)
+    ]
+    direct_ids = list(dict.fromkeys(direct_ids))
+    _route_pending_paper_dependent_nodes(
+        db,
+        run,
+        paper_dependent_nodes,
+        source_node_key=source_node.node_key,
+        direct_paper_ids=direct_ids,
+    )
+    if len(direct_ids) >= 2:
+        if comparable:
+            _store_strategy_decision(
+                db,
+                run_id=run.id,
+                node=comparable[0],
+                strategy="semantic_route",
+                outcome="comparison_allowed",
+                reason=(
+                    f"语义判断确认 {len(direct_ids)} 篇直接相关论文，"
+                    "允许进行多论文证据比较。"
+                ),
+                details={"direct_paper_ids": direct_ids[:5]},
+            )
+        db.commit()
+        return
+
+    if len(direct_ids) == 1:
+        if not comparable:
+            db.commit()
+            return
+        chosen = comparable[0]
+        paper_id = direct_ids[0]
+        direct_chunk_ids = [
+            int(source["chunk_id"])
+            for source in result.get("sources", [])
+            if isinstance(source, dict)
+            and source.get("paper_id") == paper_id
+            and source.get("relevance_status") == "direct"
+            and isinstance(source.get("chunk_id"), int)
+        ]
+        _rewrite_compare_node_as_single_analysis(
+            db,
+            run,
+            chosen,
+            paper_id=paper_id,
+            query=query,
+            direct_chunk_ids=list(dict.fromkeys(direct_chunk_ids)),
+        )
+        for extra in comparable[1:]:
+            extra.status = "skipped"
+            extra.completed_at = _utcnow()
+            extra.error_message = (
+                "已切换到单篇证据分析，额外多论文比较节点不再执行。"
+            )
+        db.commit()
+        return
+
+    if comparable:
+        reason = (
+            "语义相关性判断未确认至少两篇直接相关论文，"
+            "跳过强制多论文比较并继续其余独立路径。"
+        )
+        _skip_pending_comparisons(
+            db,
+            run,
+            reason=reason,
+            source_node_key=source_node.node_key,
+        )
+    else:
+        db.commit()
 
 
 def _execute_fallback_tool(
@@ -1200,6 +2625,7 @@ def _execute_fallback_tool(
     *,
     registry: ToolRegistry,
     session_factory: Callable[[], Session],
+    decision_reason: str | None = None,
 ) -> tuple[bool, dict[str, Any] | None, str | None]:
     fallback_name = planned_node.fallback_tool
     if not fallback_name:
@@ -1275,6 +2701,7 @@ def _execute_fallback_tool(
                     if spec.dynamic_llm_calls
                     else None
                 ),
+                **_llm_context_fields(),
             ),
         )
         duration_ms = int((time.monotonic() - started) * 1000)
@@ -1283,6 +2710,18 @@ def _execute_fallback_tool(
                 f"替代工具执行耗时 {duration_ms}ms，超过 {spec.timeout}s 上限。",
                 code="AGENT_TOOL_TIMEOUT",
                 retryable=False,
+            )
+        semantic_purpose = _SEMANTIC_ASSESSMENT_PURPOSES.get(
+            fallback_name
+        )
+        if semantic_purpose is not None:
+            result = _assess_search_result(
+                db,
+                run,
+                node,
+                arguments,
+                result,
+                evidence_purpose=semantic_purpose,
             )
         valid_evidence = 0
         for raw_source in result.get("sources", []):
@@ -1328,8 +2767,15 @@ def _execute_fallback_tool(
             node=node,
             strategy="fallback_tool",
             outcome="succeeded",
-            reason="主工具失败后使用已注册只读替代工具。",
+            reason=(
+                decision_reason
+                or "主工具失败后使用已注册只读替代工具。"
+            ),
             fallback_tool=fallback_name,
+            details={
+                "failed_tool": node.tool_name,
+                "fallback_arguments": arguments,
+            },
         )
         node.status = "completed"
         node.error_message = None
@@ -1367,13 +2813,101 @@ def _execute_fallback_tool(
             node=node,
             strategy="fallback_tool",
             outcome="failed",
-            reason=str(exc),
+            reason=decision_reason or str(exc),
             fallback_tool=fallback_name,
             error_category=category,
+            details={"failed_tool": node.tool_name},
         )
         node.error_message = str(exc)[:2000]
         db.commit()
         return False, None, str(exc)
+
+
+def _execute_compare_single_fallback(
+    db: Session,
+    run: ResearchAgentRun,
+    node: ResearchAgentNode,
+    arguments: dict[str, Any],
+    *,
+    registry: ToolRegistry,
+    session_factory: Callable[[], Session],
+    original_error: str,
+) -> tuple[bool, dict[str, Any] | None, str | None]:
+    planned = _plan_node_for_run(run, node)
+    if planned is None:
+        return False, None, "无法定位比较节点计划。"
+    paper_ids = [
+        int(item)
+        for item in arguments.get("paper_ids", [])
+        if isinstance(item, int) and not isinstance(item, bool)
+    ]
+    if not paper_ids:
+        return False, None, "比较失败后没有可退回分析的论文 ID。"
+    index = _load_relevance_index(db, run.id)
+    direct_papers = _direct_paper_ids(index, requested=paper_ids)
+    selected_paper_id = (
+        direct_papers[0] if direct_papers else paper_ids[0]
+    )
+    direct_chunk_ids: list[int] = []
+    for key, value in index.items():
+        if (
+            value.get("status") != "direct"
+            or not key.startswith("local:")
+        ):
+            continue
+        parts = key.split(":", 2)
+        if len(parts) != 3:
+            continue
+        try:
+            key_paper_id = int(parts[1])
+            key_chunk_id = int(parts[2])
+        except ValueError:
+            continue
+        if key_paper_id == selected_paper_id:
+            direct_chunk_ids.append(key_chunk_id)
+
+    topic = (
+        " ".join((run.topic or str(arguments.get("topic") or "")).split())
+        [:200]
+    )
+    if len(topic) < 3:
+        topic = "单篇论文证据分析"
+    fallback_arguments = {
+        "paper_id": selected_paper_id,
+        "topic": topic,
+        "focus_query": (
+            run.research_question or run.topic or topic
+        )[:300],
+        "research_question": (
+            run.research_question or run.topic or topic
+        )[:1000],
+        "include_future_work": bool(
+            arguments.get("include_future_work", True)
+        ),
+        "evidence_chunk_ids": list(dict.fromkeys(direct_chunk_ids))[:20],
+    }
+    adaptive_plan = planned.model_copy(
+        update={
+            "fallback_tool": "analyze_paper_evidence",
+            "fallback_arguments": fallback_arguments,
+        }
+    )
+    success, result, error = _execute_fallback_tool(
+        db,
+        run,
+        node,
+        adaptive_plan,
+        registry=registry,
+        session_factory=session_factory,
+        decision_reason=(
+            f"多论文综述失败（{original_error[:500]}）；"
+            f"切换到 paper_id={selected_paper_id} 的可追溯单篇证据分析。"
+        ),
+    )
+    if success:
+        node.tool_name = "analyze_paper_evidence"
+        db.commit()
+    return success, result, error
 
 
 def _execute_node(
@@ -1453,8 +2987,104 @@ def _execute_node(
                 },
             },
         )
-        _fail_run(db, run, f"数据绑定失败：{exc}", node=node)
+        if node.tool_name == "compare_papers" and planned_node is not None:
+            paper_ids: list[int] = []
+            for binding in planned_node.input_bindings.values():
+                output = completed_outputs.get(binding.source_node_id, {})
+                candidates = output.get("result_paper_ids", [])
+                if not isinstance(candidates, list):
+                    continue
+                paper_ids.extend(
+                    int(item)
+                    for item in candidates
+                    if isinstance(item, int)
+                    and not isinstance(item, bool)
+                )
+            paper_ids = list(dict.fromkeys(paper_ids))
+            if paper_ids:
+                fallback_arguments = {
+                    **planned_node.arguments,
+                    "paper_ids": paper_ids[:5],
+                }
+                success, result, error = _execute_compare_single_fallback(
+                    db,
+                    run,
+                    node,
+                    fallback_arguments,
+                    registry=registry,
+                    session_factory=session_factory,
+                    original_error=(
+                        f"比较输入绑定失败：{exc.code}"
+                    ),
+                )
+                if success:
+                    return True, result, None, True
+        if (
+            planned_node is not None
+            and not planned_node.critical
+            and planned_node.failure_strategy == "skip"
+        ):
+            node.status = "skipped"
+            node.completed_at = _utcnow()
+            _store_strategy_decision(
+                db,
+                run_id=run.id,
+                node=node,
+                strategy="skip",
+                outcome="skipped",
+                reason=str(exc),
+                error_category="validation_error",
+            )
+            db.commit()
+            return False, None, str(exc), True
+        _fail_run(
+            db,
+            run,
+            f"数据绑定失败：{exc}",
+            node=node,
+        )
         return False, None, str(exc), False
+
+    adaptive_routing: dict[str, Any] | None = None
+    if node.tool_name == "compare_papers":
+        arguments, adaptive_routing = _restrict_compare_arguments(
+            db,
+            run.id,
+            arguments,
+        )
+        if (
+            adaptive_routing.get("applied")
+            and not adaptive_routing.get("sufficient_for_comparison")
+        ):
+            success, result, error = _execute_compare_single_fallback(
+                db,
+                run,
+                node,
+                arguments,
+                registry=registry,
+                session_factory=session_factory,
+                original_error=(
+                    "语义判断未确认至少两篇直接相关论文"
+                ),
+            )
+            if success:
+                return True, result, None, True
+            _fail_run(
+                db,
+                run,
+                error or "单篇证据分析降级失败。",
+                node=node,
+            )
+            return False, None, error, False
+        if adaptive_routing.get("applied"):
+            try:
+                registry.validate_arguments(
+                    node.tool_name or "",
+                    arguments,
+                )
+            except ToolExecutionError as exc:
+                _fail_run(db, run, str(exc), node=node)
+                return False, None, str(exc), False
 
     _store_node_artifact(
         db,
@@ -1467,6 +3097,7 @@ def _execute_node(
             "original_arguments": original_arguments,
             "resolved_arguments": arguments,
             "binding_sources": binding_sources,
+            "adaptive_routing": adaptive_routing,
         },
     )
     last_error: str | None = None
@@ -1571,6 +3202,7 @@ def _execute_node(
                         if spec.dynamic_llm_calls
                         else None
                     ),
+                    **_llm_context_fields(),
                 ),
             )
             duration_ms = int((time.monotonic() - started) * 1000)
@@ -1579,6 +3211,18 @@ def _execute_node(
                     f"工具执行耗时 {duration_ms}ms，超过声明的 {spec.timeout}s 上限。",
                     code="AGENT_TOOL_TIMEOUT",
                     retryable=True,
+                )
+            semantic_purpose = _SEMANTIC_ASSESSMENT_PURPOSES.get(
+                node.tool_name or ""
+            )
+            if semantic_purpose is not None:
+                result = _assess_search_result(
+                    db,
+                    run,
+                    node,
+                    arguments,
+                    result,
+                    evidence_purpose=semantic_purpose,
                 )
             valid_evidence = 0
             for raw_source in result.get("sources", []):
@@ -1644,8 +3288,42 @@ def _execute_node(
             last_error = str(exc)
             retryable = exc.retryable
             last_error_category = exc.category
+            rate_limited = exc.code == "ARXIV_RATE_LIMITED"
+            if rate_limited:
+                retry_after = exc.details.get("retry_after")
+                _store_strategy_decision(
+                    db,
+                    run_id=run.id,
+                    node=node,
+                    strategy="rate_limit_stop",
+                    outcome="failed",
+                    reason=(
+                        "arXiv 返回限流，停止当前节点重试并保留剩余"
+                        " arXiv 请求预算。"
+                    ),
+                    error_category=exc.category,
+                    details={
+                        "error_code": exc.code,
+                        "retry_after": retry_after,
+                        "retry_after_seconds": exc.details.get(
+                            "retry_after_seconds"
+                        ),
+                        "cooldown_seconds": exc.details.get(
+                            "cooldown_seconds"
+                        ),
+                        "remaining_arxiv_requests": max(
+                            0,
+                            run.max_arxiv_requests
+                            - run.arxiv_requests_used,
+                        ),
+                    },
+                )
             db.commit()
-            if not exc.retryable or attempt >= max_attempts:
+            if (
+                rate_limited
+                or not exc.retryable
+                or attempt >= max_attempts
+            ):
                 break
         except Exception as exc:
             if isinstance(exc, LeaseLostError):
@@ -1691,6 +3369,23 @@ def _execute_node(
                 planned_node,
                 registry=registry,
                 session_factory=session_factory,
+            )
+        )
+        if fallback_success:
+            return True, fallback_result, None, True
+        last_error = fallback_error or last_error
+        last_error_category = "external_service_error"
+
+    if node.tool_name == "compare_papers":
+        fallback_success, fallback_result, fallback_error = (
+            _execute_compare_single_fallback(
+                db,
+                run,
+                node,
+                arguments,
+                registry=registry,
+                session_factory=session_factory,
+                original_error=last_error or "多论文证据综述失败。",
             )
         )
         if fallback_success:
@@ -1870,6 +3565,7 @@ def execute_research_run(
             )
             if elapsed > run.max_execution_seconds:
                 _fail_run(db, run, "总执行时间预算已耗尽。")
+                _finalize_run(db, run, force_partial=True)
                 return
             if not _has_unfinished_nodes(run):
                 _finalize_run(db, run)
@@ -1898,23 +3594,145 @@ def execute_research_run(
             if not success:
                 if _is_cancel_requested(run.id, session_factory):
                     _mark_cancelled(db, run)
+                    return
                 if not can_continue:
+                    _mark_dependency_blocked_nodes(db, run)
+                    db.expire(run, ["nodes"])
+                    if _select_ready_node(run) is not None:
+                        run.status = "running"
+                        run.error_message = None
+                        db.commit()
+                        continue
+                    _finalize_run(db, run)
                     return
                 continue
 
             db.refresh(run)
             if (
+                node.tool_name == "search_arxiv"
+                and result is not None
+                and int(result.get("result_count") or 0) == 0
+            ):
+                node_arguments = _json_load(node.input_json, {})
+                _store_node_artifact(
+                    db,
+                    run_id=run.id,
+                    artifact_type="replan_decision",
+                    payload={
+                        "trigger": "external_search_result",
+                        "old_plan_version": run.plan_version,
+                        "new_plan_version": None,
+                        "reason": (
+                            "arXiv 外部补充检索已执行，但未返回任何"
+                            "题录或摘要结果。"
+                        ),
+                        "planner_source": "controlled_replan",
+                        "added_nodes": [],
+                        "accepted": True,
+                        "error_category": "empty_result",
+                        "external_search_requested": True,
+                        "external_search_triggered": True,
+                        "external_search_completed": True,
+                        "external_search_query": str(
+                            node_arguments.get("query") or ""
+                        ),
+                        "external_search_result_count": 0,
+                        "remaining_tool_calls": (
+                            run.max_tool_calls - run.tool_calls_used
+                        ),
+                        "remaining_arxiv_requests": (
+                            run.max_arxiv_requests
+                            - run.arxiv_requests_used
+                        ),
+                        "remaining_llm_calls": (
+                            run.max_llm_calls - run.llm_calls_used
+                        ),
+                    },
+                )
+                db.commit()
+            if (
                 node.tool_name == "search_local_papers"
                 and result is not None
-                and run.replan_count < run.max_replans
+            ):
+                _adapt_execution_to_relevance(
+                    db,
+                    run,
+                    source_node=node,
+                    result=result,
+                    query=str(result.get("query") or ""),
+                )
+                db.refresh(run)
+            zero_evidence_trigger = (
+                node.tool_name == "search_local_papers"
+                and _search_result_has_zero_effective_evidence(result)
+            )
+            can_replan = run.replan_count < run.max_replans
+            zero_evidence_replan_exhausted = (
+                zero_evidence_trigger
+                and _zero_evidence_replan_used(db, run.id)
+            )
+            elapsed_before_replan = (
+                (_utcnow() - run.started_at).total_seconds()
+                if run.started_at
+                else 0
+            )
+            remaining_tool_calls = (
+                run.max_tool_calls - run.tool_calls_used
+            )
+            remaining_arxiv_requests = (
+                run.max_arxiv_requests - run.arxiv_requests_used
+            )
+            replan_budget_block_reason: str | None = None
+            if elapsed_before_replan >= run.max_execution_seconds:
+                replan_budget_block_reason = (
+                    "总执行时间预算已耗尽，未触发额外重规划。"
+                )
+            elif remaining_tool_calls <= 0:
+                replan_budget_block_reason = (
+                    "工具调用预算已耗尽，未触发额外重规划。"
+                )
+            elif (
+                zero_evidence_trigger
+                and run.arxiv_requests_used > 0
+                and remaining_arxiv_requests <= 0
+            ):
+                replan_budget_block_reason = (
+                    "arXiv 请求预算已耗尽，未触发额外零证据重规划。"
+                )
+            allow_replan = (
+                can_replan
+                and not zero_evidence_replan_exhausted
+                and replan_budget_block_reason is None
+            )
+            if (
+                node.tool_name == "search_local_papers"
+                and result is not None
+                and allow_replan
             ):
                 old_plan_payload = _json_load(run.plan_json, {})
                 try:
                     old_plan = ValidatedPlan.model_validate(old_plan_payload)
                 except ValidationError:
                     old_plan = plan
-                replanned = planner.controlled_replan(
+                reused_node_ids = _select_replan_reuse_slots(
+                    run,
                     old_plan,
+                    budget,
+                )
+                replan_base = old_plan
+                if reused_node_ids:
+                    reused_set = set(reused_node_ids)
+                    replan_base = old_plan.model_copy(
+                        update={
+                            "nodes": [
+                                item
+                                for item in old_plan.nodes
+                                if item.id not in reused_set
+                            ]
+                        }
+                    )
+                replanned = planner.controlled_replan(
+                    replan_base,
                     budget=budget,
                     source_node_id=node.node_key,
                     result=result,
@@ -1923,20 +3741,45 @@ def execute_research_run(
                     new_ids = {
                         item.id for item in replanned.nodes
                     } - {item.id for item in old_plan.nodes}
+                    replan_decision = getattr(
+                        planner,
+                        "last_replan_decision",
+                        None,
+                    )
+                    if not isinstance(replan_decision, dict):
+                        replan_decision = {}
+                        external_node = next(
+                            (
+                                item
+                                for item in replanned.nodes
+                                if item.id in new_ids
+                                and item.tool_name == "search_arxiv"
+                            ),
+                            None,
+                        )
+                        if external_node is not None:
+                            replan_decision = {
+                                "external_search_requested": True,
+                                "external_search_query": (
+                                    external_node.arguments.get("query")
+                                ),
+                                "reason": external_node.reason,
+                                "error_category": None,
+                            }
                     if len(new_ids) > 3:
-                        _store_node_artifact(
+                        _store_replan_decision(
                             db,
-                            run_id=run.id,
-                            artifact_type="replan_decision",
-                            payload={
-                                "trigger": "search_result",
-                                "old_plan_version": old_plan.version,
-                                "new_plan_version": None,
-                                "reason": "单次重规划新增节点数超过安全上限。",
-                                "planner_source": replanned.generated_by,
-                                "added_nodes": sorted(new_ids),
-                                "accepted": False,
-                            },
+                            run,
+                            old_plan,
+                            accepted=False,
+                            new_plan_version=None,
+                            reason="单次重规划新增节点数超过安全上限。",
+                            planner_source=replanned.generated_by,
+                            added_nodes=sorted(new_ids),
+                            reused_node_ids=[],
+                            decision=replan_decision,
+                            error_category="replan_node_add_limit_exceeded",
+                            zero_evidence_trigger=zero_evidence_trigger,
                         )
                         db.commit()
                         continue
@@ -1945,31 +3788,34 @@ def execute_research_run(
                         run,
                         replanned,
                         new_node_ids=new_ids,
+                        reused_node_slots=dict(
+                            zip(
+                                sorted(new_ids),
+                                reused_node_ids,
+                            )
+                        ),
                     )
                     run.replan_count += 1
-                    _store_node_artifact(
+                    reason = (
+                        replan_decision.get("reason")
+                        or ResearchPlanner.replan_reason(
+                            old_plan,
+                            source_node_id=node.node_key,
+                            result=result,
+                        )
+                    )
+                    _store_replan_decision(
                         db,
-                        run_id=run.id,
-                        artifact_type="replan_decision",
-                        payload={
-                            "trigger": "search_result",
-                            "old_plan_version": old_plan.version,
-                            "new_plan_version": replanned.version,
-                            "reason": ResearchPlanner.replan_reason(
-                                old_plan,
-                                source_node_id=node.node_key,
-                                result=result,
-                            ),
-                            "planner_source": replanned.generated_by,
-                            "added_nodes": sorted(new_ids),
-                            "accepted": True,
-                            "remaining_tool_calls": (
-                                run.max_tool_calls - run.tool_calls_used
-                            ),
-                            "remaining_llm_calls": (
-                                run.max_llm_calls - run.llm_calls_used
-                            ),
-                        },
+                        run,
+                        old_plan,
+                        accepted=True,
+                        new_plan_version=replanned.version,
+                        reason=reason,
+                        planner_source=replanned.generated_by,
+                        added_nodes=sorted(new_ids),
+                        reused_node_ids=reused_node_ids,
+                        decision=replan_decision,
+                        zero_evidence_trigger=zero_evidence_trigger,
                     )
                     _store_node_artifact(
                         db,
@@ -1978,15 +3824,125 @@ def execute_research_run(
                         payload={
                             "version": replanned.version,
                             "action": "replanned",
-                            "change_reason": ResearchPlanner.replan_reason(
-                                old_plan,
-                                source_node_id=node.node_key,
-                                result=result,
-                            ),
+                            "change_reason": reason,
                             "plan": replanned.model_dump(mode="json"),
                         },
                     )
                     db.commit()
                     plan = replanned
+                else:
+                    replan_decision = getattr(
+                        planner,
+                        "last_replan_decision",
+                        None,
+                    )
+                    if not isinstance(replan_decision, dict):
+                        already_planned = any(
+                            item.tool_name == "search_arxiv"
+                            for item in old_plan.nodes
+                        )
+                        replan_decision = {
+                            "external_search_requested": False,
+                            "external_search_query": None,
+                            "reason": (
+                                "计划中已经包含 search_arxiv。"
+                                if already_planned
+                                else "受控重规划未生成可执行节点。"
+                            ),
+                            "error_category": (
+                                "external_search_already_planned"
+                                if already_planned
+                                else "replan_not_applicable"
+                            ),
+                        }
+                    _store_replan_decision(
+                        db,
+                        run,
+                        old_plan,
+                        accepted=False,
+                        new_plan_version=None,
+                        reason=str(
+                            replan_decision.get("reason")
+                            or "受控重规划被拒绝。"
+                        ),
+                        planner_source="controlled_replan",
+                        added_nodes=[],
+                        reused_node_ids=[],
+                        decision=replan_decision,
+                        error_category=replan_decision.get(
+                            "error_category"
+                        ),
+                        zero_evidence_trigger=zero_evidence_trigger,
+                    )
+                    db.commit()
+            if (
+                node.tool_name == "search_local_papers"
+                and result is not None
+                and not allow_replan
+            ):
+                old_plan_payload = _json_load(run.plan_json, {})
+                try:
+                    old_plan = ValidatedPlan.model_validate(
+                        old_plan_payload
+                    )
+                except ValidationError:
+                    old_plan = plan
+                relevance_summary = result.get("relevance_summary")
+                direct_count = (
+                    int(
+                        relevance_summary.get("counts", {}).get(
+                            "direct"
+                        )
+                        or 0
+                    )
+                    if isinstance(relevance_summary, dict)
+                    and isinstance(
+                        relevance_summary.get("counts"),
+                        dict,
+                    )
+                    else int(result.get("result_count") or 0)
+                )
+                already_planned = any(
+                    item.tool_name == "search_arxiv"
+                    for item in old_plan.nodes
+                )
+                external_needed = direct_count < 2 and not already_planned
+                if zero_evidence_replan_exhausted:
+                    rejection_reason = (
+                        "本任务已经使用过一次零证据触发重规划；"
+                        "为避免循环，不再追加新的研究节点。"
+                    )
+                    rejection_category = "zero_evidence_replan_limit"
+                elif replan_budget_block_reason is not None:
+                    rejection_reason = replan_budget_block_reason
+                    rejection_category = "replan_budget_exhausted"
+                else:
+                    rejection_reason = (
+                        "动态重规划次数预算已耗尽，"
+                        "未触发新的研究节点。"
+                    )
+                    rejection_category = "replan_budget_exhausted"
+                _store_replan_decision(
+                    db,
+                    run,
+                    old_plan,
+                    accepted=False,
+                    new_plan_version=None,
+                    reason=rejection_reason,
+                    planner_source="controlled_replan",
+                    added_nodes=[],
+                    reused_node_ids=[],
+                    decision={
+                        "external_search_requested": external_needed,
+                        "external_search_query": (
+                            old_plan.search_query or old_plan.topic
+                        )
+                        if external_needed
+                        else None,
+                    },
+                    error_category=rejection_category,
+                    zero_evidence_trigger=zero_evidence_trigger,
+                )
+                db.commit()
     finally:
         db.close()

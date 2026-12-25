@@ -66,6 +66,11 @@ _EXPLICIT_GENERAL_KNOWLEDGE_MARKERS = (
     "通用知识",
 )
 
+_LOCAL_PAPER_ANSWER_MARKERS = (
+    "【本地论文证据】",
+    "【本地论文研究情况（仅依据本地论文证据）】",
+)
+
 _PAPER_EVIDENCE_MARKERS = (
     "根据论文",
     "依据论文",
@@ -78,6 +83,132 @@ _PAPER_EVIDENCE_MARKERS = (
     "原文",
     "文中",
     "这篇论文",
+    "本地论文",
+    "本地文献",
+    "论文库",
+    "文献库",
+    "这些论文",
+    "相关论文",
+    "this paper",
+    "the paper",
+    "local library",
+    "local papers",
+)
+
+_AUTO_GENERAL_KNOWLEDGE_MARKERS = (
+    "什么是",
+    "是什么",
+    "是什么意思",
+    "含义",
+    "概念",
+    "定义",
+    "基本原理",
+    "怎么工作",
+    "如何工作",
+    "如何理解",
+    "介绍一下",
+    "解释一下",
+    "有哪些类型",
+    "有哪些方法",
+    "包括哪些",
+    "由哪些组成",
+    "由哪几部分组成",
+    "为什么",
+    "为何",
+    "what is",
+    "what are",
+    "why",
+    "explain",
+    "definition",
+    "concept",
+    "basic principle",
+    "how does",
+    "how do",
+)
+
+_PAPER_FACT_BOUNDARY_MARKERS = (
+    "这篇",
+    "该论文",
+    "本文",
+    "文中",
+    "原文",
+    "论文",
+    "文献",
+    "本地",
+    "知识库",
+    "研究结论",
+    "研究方法",
+    "实验结果",
+    "实验数据",
+    "实验设置",
+    "评估指标",
+    "消融实验",
+    "基线",
+    "多少",
+    "数值",
+    "参数量",
+    "准确率是多少",
+    "性能是多少",
+    "页码",
+    "作者",
+    "the paper",
+    "this paper",
+    "local library",
+    "experiment",
+    "dataset",
+    "baseline",
+    "metric",
+)
+
+_CLAUSE_SPLIT_PATTERN = re.compile(
+    r"[，,。；;！？?!]+|(?:并且|同时|然后|另外|以及|并(?=请|解释|总结|说明|"
+    r"比较|介绍|回答|概括|列出|讲述)|"
+    r"\s+(?:and|while|then)\s+)",
+    flags=re.IGNORECASE,
+)
+
+_CROSS_PAPER_SCOPE_MARKERS = (
+    "本地论文库",
+    "论文库中相关研究",
+    "论文库中的相关研究",
+    "论文库中的多篇研究",
+    "论文库中多篇研究",
+    "相关论文之间",
+    "相关论文",
+    "多篇论文",
+    "这些论文",
+    "各篇论文",
+    "不同论文",
+    "论文之间",
+    "几篇论文",
+    "两篇论文",
+    "这两篇",
+    "多篇研究",
+    "these papers",
+    "multiple papers",
+    "across papers",
+    "related papers",
+)
+
+_CROSS_PAPER_COMPARISON_ACTIONS = (
+    "比较",
+    "对比",
+    "横向",
+    "compare",
+    "comparison",
+)
+
+_CROSS_PAPER_CONTRAST_MARKERS = (
+    "差异",
+    "区别",
+    "不同",
+    "异同",
+    "局限",
+    "优劣",
+    "difference",
+    "comparison",
+    "trade-off",
+    "limitation",
 )
 
 _INTENT_MARKERS = {
@@ -89,6 +220,7 @@ _INTENT_MARKERS = {
         "比较两篇",
         "比较不同",
         "比较方法",
+        "比较研究",
         "对比两篇",
         "对比方法",
         "对比一下",
@@ -275,7 +407,15 @@ def _history_exchanges(
         elif pending_user is not None:
             source = (
                 "generic_knowledge"
-                if message.content.startswith("【通用知识解释（非论文证据）】")
+                if (
+                    message.content.startswith(
+                        "【通用知识解释（非论文证据）】"
+                    )
+                    and not any(
+                        marker in message.content
+                        for marker in _LOCAL_PAPER_ANSWER_MARKERS
+                    )
+                )
                 else "paper_evidence"
             )
             exchanges.append((pending_user, message.content, source))
@@ -337,36 +477,52 @@ def _has_unnegated_marker(query: str, markers: tuple[str, ...]) -> bool:
     return False
 
 
-def classify_intent(
-    query: str,
-    history: list[ChatHistoryMessage],
-) -> str:
-    normalized_query = "".join(query.split()).casefold()
-    for intent, markers in _INTENT_MARKERS.items():
-        if _has_unnegated_marker(normalized_query, markers):
-            return intent
+def has_multiple_paper_scope(query: str) -> bool:
+    normalized_query = "".join((query or "").split()).casefold()
+    if any(
+        marker in normalized_query
+        for marker in _CROSS_PAPER_SCOPE_MARKERS
+    ):
+        return True
+    single_scope_markers = (
+        "这篇论文",
+        "该论文",
+        "本文",
+        "同一篇论文",
+        "论文内部",
+        "内部",
+    )
+    return (
+        "本地" in normalized_query
+        and (
+            "论文" in normalized_query
+            or "研究" in normalized_query
+        )
+        and not any(
+            marker in normalized_query
+            for marker in single_scope_markers
+        )
+    )
 
-    if any(marker in normalized_query for marker in _PAPER_EVIDENCE_MARKERS):
-        return "paper_qa"
 
-    if is_history_dependent(query):
-        previous_user, _ = _last_relevant_exchange(history)
-        if previous_user:
-            normalized_previous = "".join(previous_user.split()).casefold()
-            for intent, markers in _INTENT_MARKERS.items():
-                if _has_unnegated_marker(normalized_previous, markers):
-                    return intent
+def is_cross_paper_comparison_query(query: str) -> bool:
+    if not has_multiple_paper_scope(query):
+        return False
+    normalized_query = "".join((query or "").split()).casefold()
+    return (
+        _has_unnegated_marker(
+            normalized_query,
+            _CROSS_PAPER_COMPARISON_ACTIONS,
+        )
+        or _has_unnegated_marker(
+            normalized_query,
+            _CROSS_PAPER_CONTRAST_MARKERS,
+        )
+    )
 
-    return "paper_qa"
 
-
-def resolve_knowledge_source(
-    query: str,
-    history: list[ChatHistoryMessage],
-) -> str:
-    normalized_query = "".join(query.split()).casefold()
-
-    negative_spans = []
+def _negative_paper_spans(normalized_query: str) -> list[tuple[int, int]]:
+    negative_spans: list[tuple[int, int]] = []
     marker_matches = sorted(
         (
             (start, start + len(marker))
@@ -377,18 +533,155 @@ def resolve_knowledge_source(
         key=lambda span: (span[0], -(span[1] - span[0])),
     )
     for start, end in marker_matches:
-        if any(start < current_end and end > current_start
-               for current_start, current_end in negative_spans):
+        if any(
+            start < current_end and end > current_start
+            for current_start, current_end in negative_spans
+        ):
             continue
         prefix = normalized_query[:start]
         if prefix.endswith(("不是", "并非")):
             continue
         negative_spans.append((start, end))
+    return negative_spans
 
+
+def _mask_spans(
+    normalized_query: str,
+    spans: list[tuple[int, int]],
+) -> str:
     source_text = list(normalized_query)
-    for start, end in negative_spans:
+    for start, end in spans:
         source_text[start:end] = " " * (end - start)
-    source_text = "".join(source_text)
+    return "".join(source_text)
+
+
+def _query_clauses(query: str) -> list[str]:
+    return [
+        clause.strip()
+        for clause in _CLAUSE_SPLIT_PATTERN.split(query or "")
+        if clause and clause.strip()
+    ]
+
+
+def _is_general_explanation_clause(clause: str) -> bool:
+    normalized = "".join(clause.split()).casefold()
+    if not normalized:
+        return False
+    has_general_marker = any(
+        marker in normalized
+        for marker in _AUTO_GENERAL_KNOWLEDGE_MARKERS
+    ) or (
+        "解释" in normalized
+        and not any(
+            marker in normalized
+            for marker in _PAPER_FACT_BOUNDARY_MARKERS
+        )
+    )
+    if not has_general_marker:
+        return False
+    if any(
+        marker in normalized
+        for marker in _PAPER_FACT_BOUNDARY_MARKERS
+    ):
+        return False
+    return True
+
+
+def _is_paper_scope_clause(clause: str) -> bool:
+    normalized = "".join(clause.split()).casefold()
+    return any(
+        marker in normalized
+        for marker in _PAPER_EVIDENCE_MARKERS
+    )
+
+
+def is_mixed_knowledge_query(
+    query: str,
+    history: list[ChatHistoryMessage],
+    *,
+    has_selected_paper_scope: bool = False,
+) -> bool:
+    """Return whether one query asks both for a concept and local paper facts."""
+    normalized_query = "".join(query.split()).casefold()
+    negative_spans = _negative_paper_spans(normalized_query)
+    positive_text = _mask_spans(normalized_query, negative_spans)
+    clauses = _query_clauses(query)
+
+    has_general_clause = any(
+        _is_general_explanation_clause(clause)
+        for clause in clauses
+    )
+    has_paper_clause = any(
+        _is_paper_scope_clause(clause)
+        for clause in clauses
+    )
+    if not has_paper_clause and has_selected_paper_scope:
+        return False
+    return (
+        has_general_clause
+        and has_paper_clause
+        and any(
+            marker in positive_text
+            for marker in _PAPER_EVIDENCE_MARKERS
+        )
+    )
+
+
+def extract_paper_evidence_question(query: str) -> str:
+    """Keep the local-paper clauses when a mixed query is split by source."""
+    paper_clauses = [
+        clause
+        for clause in _query_clauses(query)
+        if _is_paper_scope_clause(clause)
+    ]
+    if not paper_clauses:
+        return query
+    return "；".join(paper_clauses)
+
+
+def classify_intent(
+    query: str,
+    history: list[ChatHistoryMessage],
+) -> str:
+    normalized_query = "".join(query.split()).casefold()
+    comparative_markers = _INTENT_MARKERS["comparative_analysis"]
+    if (
+        _has_unnegated_marker(normalized_query, comparative_markers)
+        or is_cross_paper_comparison_query(query)
+    ):
+        return "comparative_analysis"
+
+    for intent, markers in _INTENT_MARKERS.items():
+        if intent == "comparative_analysis":
+            continue
+        if _has_unnegated_marker(normalized_query, markers):
+            return intent
+
+    if any(marker in normalized_query for marker in _PAPER_EVIDENCE_MARKERS):
+        return "paper_qa"
+
+    if is_history_dependent(query):
+        previous_user, _ = _last_relevant_exchange(history)
+        if previous_user:
+            normalized_previous = "".join(previous_user.split()).casefold()
+            if is_cross_paper_comparison_query(previous_user):
+                return "comparative_analysis"
+            for intent, markers in _INTENT_MARKERS.items():
+                if _has_unnegated_marker(normalized_previous, markers):
+                    return intent
+
+    return "paper_qa"
+
+
+def resolve_knowledge_source(
+    query: str,
+    history: list[ChatHistoryMessage],
+    *,
+    has_selected_paper_scope: bool = False,
+) -> str:
+    normalized_query = "".join(query.split()).casefold()
+    negative_spans = _negative_paper_spans(normalized_query)
+    source_text = _mask_spans(normalized_query, negative_spans)
 
     if any(marker in source_text for marker in _PAPER_EVIDENCE_MARKERS):
         return "paper_evidence"
@@ -399,10 +692,39 @@ def resolve_knowledge_source(
         for marker in _EXPLICIT_GENERAL_KNOWLEDGE_MARKERS
     ):
         return "generic_knowledge"
+    if has_selected_paper_scope:
+        return "paper_evidence"
 
     for message in reversed(history):
         if message.role == "assistant":
-            if message.content.startswith("【通用知识解释（非论文证据）】"):
+            if (
+                message.content.startswith(
+                    "【通用知识解释（非论文证据）】"
+                )
+                and not any(
+                    marker in message.content
+                    for marker in _LOCAL_PAPER_ANSWER_MARKERS
+                )
+            ):
                 return "generic_knowledge"
-            break
+            return "paper_evidence"
+
+    if any(
+        _is_general_explanation_clause(clause)
+        for clause in _query_clauses(query)
+    ) or (
+        any(
+            marker in normalized_query
+            for marker in ("比较", "对比", "compare")
+        )
+        and any(
+            marker in normalized_query
+            for marker in ("区别", "差异", "异同", "difference")
+        )
+        and not any(
+            marker in normalized_query
+            for marker in _PAPER_FACT_BOUNDARY_MARKERS
+        )
+    ):
+        return "generic_knowledge"
     return "paper_evidence"

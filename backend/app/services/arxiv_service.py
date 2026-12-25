@@ -6,6 +6,7 @@ import threading
 import time
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 import httpx
@@ -15,6 +16,7 @@ from app.core.exceptions import AppError
 
 ARXIV_API_URL = "https://export.arxiv.org/api/query"
 ARXIV_REQUEST_INTERVAL_SECONDS = 3.0
+ARXIV_RATE_LIMIT_FALLBACK_COOLDOWN_SECONDS = 60.0
 ARXIV_TIMEOUT_SECONDS = 15.0
 ARXIV_MAX_PAGE_SIZE = 50
 ATOM_NS = {"atom": "http://www.w3.org/2005/Atom"}
@@ -33,6 +35,7 @@ SORT_MAP = {
 }
 _ARXIV_GATE_LOCK = threading.Lock()
 _last_arxiv_request_at = 0.0
+_next_arxiv_request_allowed_at = 0.0
 _ARXIV_ID_PATTERN = re.compile(
     r"(?:[a-z-]+(?:\.[a-z]{2})?/\d{7}|\d{4}\.\d{4,5})",
     re.IGNORECASE,
@@ -60,13 +63,57 @@ def _parse_datetime(value: str | None) -> str | None:
     return parsed.isoformat()
 
 
+def _parse_retry_after(
+    value: str | None,
+    *,
+    now: datetime | None = None,
+) -> float | None:
+    normalized = (value or "").strip()
+    if not normalized:
+        return None
+    try:
+        seconds = float(normalized)
+    except ValueError:
+        seconds = None
+    if seconds is not None:
+        if not math.isfinite(seconds) or seconds < 0:
+            return None
+        return seconds
+    try:
+        retry_at = parsedate_to_datetime(normalized)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if retry_at.tzinfo is None:
+        retry_at = retry_at.replace(tzinfo=timezone.utc)
+    reference = now or datetime.now(timezone.utc)
+    if reference.tzinfo is None:
+        reference = reference.replace(tzinfo=timezone.utc)
+    return max(0.0, (retry_at - reference).total_seconds())
+
+
+def _set_arxiv_cooldown(cooldown_seconds: float) -> None:
+    global _next_arxiv_request_allowed_at
+    with _ARXIV_GATE_LOCK:
+        _next_arxiv_request_allowed_at = max(
+            _next_arxiv_request_allowed_at,
+            time.monotonic() + max(0.0, cooldown_seconds),
+        )
+
+
 def _wait_for_rate_limit() -> None:
     global _last_arxiv_request_at
-    with _ARXIV_GATE_LOCK:
-        elapsed = time.monotonic() - _last_arxiv_request_at
-        if elapsed < ARXIV_REQUEST_INTERVAL_SECONDS:
-            time.sleep(ARXIV_REQUEST_INTERVAL_SECONDS - elapsed)
-        _last_arxiv_request_at = time.monotonic()
+    while True:
+        with _ARXIV_GATE_LOCK:
+            now = time.monotonic()
+            allowed_at = max(
+                _last_arxiv_request_at + ARXIV_REQUEST_INTERVAL_SECONDS,
+                _next_arxiv_request_allowed_at,
+            )
+            wait_seconds = allowed_at - now
+            if wait_seconds <= 0:
+                _last_arxiv_request_at = now
+                return
+        time.sleep(wait_seconds)
 
 
 def _fetch_atom(params: dict[str, Any]) -> bytes:
@@ -100,11 +147,22 @@ def _fetch_atom(params: dict[str, Any]) -> bytes:
 
     if response.status_code == 429:
         retry_after = response.headers.get("Retry-After")
+        retry_after_seconds = _parse_retry_after(retry_after)
+        cooldown_seconds = (
+            retry_after_seconds
+            if retry_after_seconds is not None
+            else ARXIV_RATE_LIMIT_FALLBACK_COOLDOWN_SECONDS
+        )
+        _set_arxiv_cooldown(cooldown_seconds)
         raise AppError(
             "arXiv 服务请求过于频繁，请稍后重试。",
             code="ARXIV_RATE_LIMITED",
             status_code=429,
-            details={"retry_after": retry_after},
+            details={
+                "retry_after": retry_after,
+                "retry_after_seconds": retry_after_seconds,
+                "cooldown_seconds": cooldown_seconds,
+            },
         )
     if response.status_code >= 500:
         raise AppError(

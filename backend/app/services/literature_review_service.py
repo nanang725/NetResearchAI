@@ -21,7 +21,11 @@ from app.services.llm_json import (
     safe_diagnostics,
 )
 from app.services.llm_service import get_llm_client
-from app.services.retrieval_service import search_chunks_hybrid
+from app.services.retrieval_service import (
+    detect_reference_chunk_ids,
+    is_non_body_chunk,
+    search_chunks_hybrid,
+)
 
 
 class ReviewSectionOutput(BaseModel):
@@ -70,6 +74,9 @@ class LiteratureReviewOutput(BaseModel):
 
 
 REVIEW_EVIDENCE_PER_PAPER = 4
+REVIEW_CONCLUSION_EVIDENCE_PER_PAPER = 3
+REVIEW_CONCLUSION_CONTEXT_PER_PAPER = 2
+REVIEW_CONCLUSION_ACCEPTED_EVIDENCE_PER_PAPER = 3
 REVIEW_DISCLAIMER = (
     "本综述由 AI 根据所选论文的检索证据辅助生成，不是论文原文，"
     "不构成新的论文证据；关键结论请回看引用片段。"
@@ -132,11 +139,37 @@ COMPARISON_MARKERS = {
     ),
     "conclusions": (
         "conclusion",
-        "we conclude",
+        "conclusions",
+        "discussion",
+        "summary",
         "finding",
+        "findings",
+        "abstract",
+        "in conclusion",
+        "we conclude",
+        "we find",
+        "our findings",
+        "this paper concludes",
+        "results show",
+        "results indicate",
+        "results demonstrate",
+        "experimental results show",
+        "the results suggest",
+        "authors conclude",
         "demonstrate",
         "indicate",
         "结论",
+        "总结",
+        "综上",
+        "总之",
+        "研究表明",
+        "结果表明",
+        "实验结果表明",
+        "主要发现",
+        "研究发现",
+        "作者结论",
+        "作者认为",
+        "本文认为",
         "表明",
         "说明",
         "发现",
@@ -160,6 +193,63 @@ INSUFFICIENT_EVIDENCE_MARKERS = (
     "未能确认",
 )
 
+CONCLUSION_RETRIEVAL_MARKERS = (
+    "conclusion",
+    "conclusions",
+    "discussion",
+    "summary",
+    "findings",
+    "abstract",
+    "in conclusion",
+    "we conclude",
+    "we find",
+    "our findings",
+    "this paper concludes",
+    "研究结论",
+    "结论",
+    "总结",
+    "主要发现",
+    "研究发现",
+)
+
+CONCLUSION_HEADING_PATTERN = re.compile(
+    r"(?im)(?:^|[\n.!?])\s*"
+    r"(?:(?:\d+(?:\.\d+)*\.?|[IVXLC]+\.?)\s*)?"
+    r"(?:abstract|conclusions?|discussion|summary|findings|"
+    r"研究结论|结论|总结|主要发现)"
+)
+
+EXPLICIT_CONCLUSION_HEADING_PATTERN = re.compile(
+    r"(?im)(?:^|[\n.!?])\s*"
+    r"(?:(?:\d+(?:\.\d+)*\.?|[IVXLC]+\.?)\s*)?"
+    r"(?:conclusions?|研究结论|结论)"
+    r"(?=\s|[:：]|$)"
+)
+
+CONCLUSION_STRONG_MARKERS = (
+    "in conclusion",
+    "we conclude",
+    "we find",
+    "our findings",
+    "this paper concludes",
+    "authors conclude",
+    "研究结论",
+    "作者结论",
+    "作者认为",
+    "本文认为",
+    "研究表明",
+    "实验结果表明",
+    "主要发现",
+)
+
+CONCLUSION_FINDING_MARKERS = (
+    "results show",
+    "results indicate",
+    "results demonstrate",
+    "the results suggest",
+    "结果表明",
+)
+
 
 def _paper_short(value: str, limit: int) -> str:
     normalized = re.sub(r"\s+", " ", value or "").strip()
@@ -169,6 +259,172 @@ def _paper_short(value: str, limit: int) -> str:
 def _future_signal(text: str) -> bool:
     lowered = text.casefold()
     return any(marker in lowered for marker in FUTURE_WORK_MARKERS)
+
+
+def _conclusion_signal_score(text: str) -> int:
+    lowered = " ".join((text or "").split()).casefold()
+    if not lowered:
+        return 0
+
+    score = 0
+    if EXPLICIT_CONCLUSION_HEADING_PATTERN.search(text or ""):
+        score += 300
+    elif CONCLUSION_HEADING_PATTERN.search(text or ""):
+        score += 120
+    if any(marker in lowered for marker in CONCLUSION_STRONG_MARKERS):
+        score += 80
+    if any(
+        marker in lowered
+        for marker in (
+            "conclusion",
+            "discussion",
+            "summary",
+            "finding",
+            "abstract",
+        )
+    ):
+        score += 50
+    if any(marker in lowered for marker in CONCLUSION_FINDING_MARKERS):
+        score += 40
+    if any(
+        marker in lowered
+        for marker in (
+            "demonstrate",
+            "indicate",
+            "表明",
+            "说明",
+            "发现",
+            "证明",
+        )
+    ):
+        score += 10
+    return score
+
+
+def _needs_conclusion_context(text: str) -> bool:
+    stripped = (text or "").strip()
+    if not stripped:
+        return False
+    match = (
+        EXPLICIT_CONCLUSION_HEADING_PATTERN.search(stripped)
+        or CONCLUSION_HEADING_PATTERN.search(stripped)
+    )
+    if match is None:
+        return False
+    remaining = stripped[match.end():].strip(" \t\r\n:：.-")
+    underdeveloped_heading = (
+        len(stripped) <= 320
+        or len(remaining) <= 180
+        or match.start() >= max(0, len(stripped) - 80)
+    )
+    incomplete_section = (
+        bool(EXPLICIT_CONCLUSION_HEADING_PATTERN.search(stripped))
+        and not bool(re.search(r'[.!?。！？]["”’)]?\s*$', stripped))
+    )
+    return (
+        underdeveloped_heading
+        or incomplete_section
+    )
+
+
+def _conclusion_chunks(
+    db: Session,
+    paper_ids: list[int],
+) -> dict[int, list[tuple[PaperChunk, str]]]:
+    grouped: dict[int, list[tuple[PaperChunk, str]]] = defaultdict(list)
+    clauses = [
+        PaperChunk.text.ilike(f"%{marker}%")
+        for marker in CONCLUSION_RETRIEVAL_MARKERS
+    ]
+    for paper_id in paper_ids:
+        try:
+            reference_chunk_ids = detect_reference_chunk_ids(
+                db=db,
+                paper_id=paper_id,
+            )
+        except Exception:
+            reference_chunk_ids = set()
+
+        rows = (
+            db.query(PaperChunk)
+            .filter(
+                PaperChunk.paper_id == paper_id,
+                or_(*clauses),
+            )
+            .order_by(
+                PaperChunk.page_number.asc(),
+                PaperChunk.page_chunk_index.asc(),
+                PaperChunk.chunk_index.asc(),
+            )
+            .all()
+        )
+        eligible_rows = []
+        heading_anchors = []
+        for chunk in rows:
+            non_body = is_non_body_chunk(
+                text=chunk.text,
+                reference_chunk_ids=reference_chunk_ids,
+                chunk_id=chunk.id,
+                content_type=chunk.content_type or "paragraph",
+            )
+            if not non_body:
+                eligible_rows.append(chunk)
+                continue
+            if _needs_conclusion_context(chunk.text):
+                heading_anchors.append(chunk)
+        rows = eligible_rows
+        rows.sort(
+            key=lambda chunk: (
+                -_conclusion_signal_score(chunk.text),
+                chunk.page_number,
+                chunk.page_chunk_index,
+                chunk.chunk_index,
+                chunk.id,
+            )
+        )
+        direct_chunks = rows[:REVIEW_CONCLUSION_EVIDENCE_PER_PAPER]
+        selected: dict[int, tuple[PaperChunk, str]] = {
+            chunk.id: (chunk, "conclusion_section")
+            for chunk in direct_chunks
+        }
+        context_count = 0
+        for chunk in [
+            *direct_chunks,
+            *heading_anchors[:REVIEW_CONCLUSION_EVIDENCE_PER_PAPER],
+        ]:
+            if not _needs_conclusion_context(chunk.text):
+                continue
+            current = chunk
+            while context_count < REVIEW_CONCLUSION_CONTEXT_PER_PAPER:
+                adjacent = (
+                    db.query(PaperChunk)
+                    .filter(
+                        PaperChunk.paper_id == paper_id,
+                        PaperChunk.chunk_index > current.chunk_index,
+                    )
+                    .order_by(
+                        PaperChunk.chunk_index.asc(),
+                        PaperChunk.id.asc(),
+                    )
+                    .first()
+                )
+                if adjacent is None or adjacent.id in selected:
+                    break
+                if is_non_body_chunk(
+                    text=adjacent.text,
+                    reference_chunk_ids=reference_chunk_ids,
+                    chunk_id=adjacent.id,
+                    content_type=adjacent.content_type or "paragraph",
+                ):
+                    break
+                selected[adjacent.id] = (
+                    adjacent,
+                    "conclusion_adjacent_context",
+                )
+                context_count += 1
+                current = adjacent
+        grouped[paper_id] = list(selected.values())
+    return grouped
 
 
 def _dimension_evidence_map(
@@ -182,15 +438,50 @@ def _dimension_evidence_map(
     for dimension in COMPARISON_DIMENSIONS:
         markers = COMPARISON_MARKERS[dimension]
         for paper in papers:
-            for item in evidence:
+            candidates: list[tuple[int, int, dict]] = []
+            for evidence_index, item in enumerate(evidence):
                 if item["paper_id"] != paper.id:
                     continue
                 lowered = item["evidence"].casefold()
-                if not any(marker in lowered for marker in markers):
+                aspect_hints = item.get("dimension_hints", [])
+                matched_marker = any(
+                    marker in lowered for marker in markers
+                )
+                hinted = (
+                    dimension == "conclusions"
+                    and dimension in aspect_hints
+                )
+                if not matched_marker and not hinted:
                     continue
-                if len(mapped[dimension][paper.id]) >= 2:
-                    continue
-                mapped[dimension][paper.id].append(item)
+                score = (
+                    _conclusion_signal_score(item["evidence"])
+                    + (
+                        300
+                        if item.get("retrieval_purpose")
+                        == "conclusion_adjacent_context"
+                        else 50 if hinted else 0
+                    )
+                    if dimension == "conclusions"
+                    else 0
+                )
+                candidates.append((score, evidence_index, item))
+            if dimension == "conclusions":
+                candidates.sort(
+                    key=lambda candidate: (
+                        -candidate[0],
+                        candidate[1],
+                    )
+                )
+            mapped[dimension][paper.id] = [
+                candidate[2]
+                for candidate in candidates[
+                    :(
+                        REVIEW_CONCLUSION_ACCEPTED_EVIDENCE_PER_PAPER
+                        if dimension == "conclusions"
+                        else 2
+                    )
+                ]
+            ]
     return mapped
 
 
@@ -219,6 +510,15 @@ def _dimension_prompt_text(
             + "\n".join(paper_blocks)
         )
     return "\n\n".join(blocks)
+
+
+def _review_retrieval_note(item: dict) -> str:
+    purpose = item.get("retrieval_purpose")
+    if purpose == "conclusion_section":
+        return "\n检索用途：研究结论章节定向召回"
+    if purpose == "conclusion_adjacent_context":
+        return "\n检索用途：研究结论标题后的相邻 Chunk 章节上下文"
+    return ""
 
 
 def _validated_citation_ids(value: Any) -> list[int]:
@@ -299,11 +599,13 @@ def collect_review_evidence(
         if include_future_work
         else {}
     )
+    conclusion_by_paper = _conclusion_chunks(db, paper_ids)
     evidence: list[dict] = []
     next_id = 1
     topic_evidence_counts: dict[int, int] = {}
     future_ids: set[int] = set()
     seen_chunk_ids: set[int] = set()
+    evidence_by_chunk_id: dict[int, dict] = {}
     for paper in papers:
         results = search_chunks_hybrid(
             db=db,
@@ -331,19 +633,43 @@ def collect_review_evidence(
                     "chunk_id": chunk_id,
                     "evidence": _paper_short(str(item.get("text", "")), 1600),
                     "future_candidate": False,
+                    "dimension_hints": [],
+                    "retrieval_purpose": "topic_retrieval",
                 }
             )
+            evidence_by_chunk_id[chunk_id] = evidence[-1]
+            next_id += 1
+        for chunk, retrieval_purpose in conclusion_by_paper.get(paper.id, []):
+            if chunk.id in seen_chunk_ids:
+                existing = evidence_by_chunk_id.get(chunk.id)
+                if existing is not None:
+                    hints = existing.setdefault("dimension_hints", [])
+                    if "conclusions" not in hints:
+                        hints.append("conclusions")
+                    existing["retrieval_purpose"] = retrieval_purpose
+                continue
+            seen_chunk_ids.add(chunk.id)
+            evidence.append(
+                {
+                    "citation_id": next_id,
+                    "paper_id": paper.id,
+                    "title": paper.title,
+                    "page_number": chunk.page_number,
+                    "chunk_id": chunk.id,
+                    "evidence": _paper_short(chunk.text, 1600),
+                    "future_candidate": False,
+                    "dimension_hints": ["conclusions"],
+                    "retrieval_purpose": retrieval_purpose,
+                }
+            )
+            evidence_by_chunk_id[chunk.id] = evidence[-1]
             next_id += 1
         if include_future_work:
             for chunk in future_by_paper.get(paper.id, []):
                 if chunk.id in seen_chunk_ids:
-                    future_ids.add(
-                        next(
-                            item["citation_id"]
-                            for item in evidence
-                            if item["chunk_id"] == chunk.id
-                        )
-                    )
+                    existing = evidence_by_chunk_id.get(chunk.id)
+                    if existing is not None:
+                        future_ids.add(existing["citation_id"])
                     continue
                 seen_chunk_ids.add(chunk.id)
                 evidence.append(
@@ -355,8 +681,11 @@ def collect_review_evidence(
                         "chunk_id": chunk.id,
                         "evidence": _paper_short(chunk.text, 1600),
                         "future_candidate": True,
+                        "dimension_hints": [],
+                        "retrieval_purpose": "future_work_retrieval",
                     }
                 )
+                evidence_by_chunk_id[chunk.id] = evidence[-1]
                 future_ids.add(next_id)
                 next_id += 1
 
@@ -364,10 +693,15 @@ def collect_review_evidence(
         {
             "paper_id": paper.id,
             "title": paper.title,
-            "evidence_count": topic_evidence_counts.get(paper.id, 0),
+            "evidence_count": sum(
+                1 for item in evidence if item["paper_id"] == paper.id
+            ),
+            "topic_evidence_count": topic_evidence_counts.get(paper.id, 0),
             "status": (
                 "covered"
-                if topic_evidence_counts.get(paper.id, 0) > 0
+                if any(
+                    item["paper_id"] == paper.id for item in evidence
+                )
                 else "insufficient_evidence"
             ),
         }
@@ -394,6 +728,7 @@ def _build_review_prompt(
             f"论文标题：{item['title']}\n"
             f"页码：{item['page_number']}\n"
             f"Chunk ID：{item['chunk_id']}\n"
+            f"{_review_retrieval_note(item)}"
             f"原文：{item['evidence']}"
         )
         for item in evidence
@@ -402,7 +737,8 @@ def _build_review_prompt(
         (
             f"- paper_id={item['paper_id']}，"
             f"title={item['title']}，"
-            f"topic_evidence={item['evidence_count']}，"
+            f"available_evidence={item['evidence_count']}，"
+            f"topic_evidence={item['topic_evidence_count']}，"
             f"status={item['status']}"
         )
         for item in coverage
@@ -466,6 +802,10 @@ def _build_review_prompt(
    citation_ids 使用空数组。
 9. claim_kind="evidence" 只能用于证据直接支持的内容；
    跨证据归纳、推测或研究建议必须标为 claim_kind="inference"。
+10. conclusions（研究结论）维度优先使用 Conclusion、Conclusions、
+    Discussion、Summary、Findings、Abstract 或作者明确结论句；只有当前
+    允许引用证据支持作者明确结论时才能输出 evidence，不得把系统推断改标
+    为原文证据。若允许引用证据仍不足，再明确输出证据不足。
 
 只返回合法 JSON，不要代码围栏，结构如下：
 {{

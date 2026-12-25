@@ -59,10 +59,19 @@
             <span class="message-label">
               {{ msg.role === 'user' ? '你的问题' : msg.role === 'imported' ? '导入的 ChatGPT 对话' : 'NetResearch AI' }}
             </span>
+            <span
+              v-if="
+                msg.role === 'ai'
+                && msg.knowledge_source === 'generic_knowledge'
+              "
+              class="general-answer-badge"
+            >
+              DeepSeek 通用知识回答 · 未经本地论文证据验证
+            </span>
             <div
               v-if="msg.role === 'ai'"
               class="markdown-body"
-              v-html="renderMarkdown(msg.content)"
+              v-html="renderMarkdown(displayMessageContent(msg))"
             ></div>
 
             <div v-else class="user-text">
@@ -78,10 +87,49 @@
               <Loading />
             </el-icon>
             <span>
-              <strong>正在检索本地论文并生成回答</strong>
+              <strong>{{ loadingTitle }}</strong>
               <small>{{ loadingStage }} · {{ loadingElapsedText }}</small>
             </span>
           </div>
+        </div>
+      </div>
+
+      <div
+        v-if="canUseGeneralFallback"
+        class="general-fallback-callout"
+        role="status"
+      >
+        <div>
+          <strong>
+            当前本地文献证据不足，暂时无法提供有充分论文依据的回答。
+          </strong>
+          <p>
+            你可以选择继续检索，或者使用 DeepSeek 通用知识回答。
+          </p>
+          <p v-if="fallbackError" class="fallback-error">
+            {{ fallbackError }}
+          </p>
+        </div>
+        <div class="fallback-actions">
+          <el-button
+            plain
+            :disabled="loading"
+            @click="focusForFollowup"
+          >
+            调整问题继续检索
+          </el-button>
+          <el-button
+            type="primary"
+            :loading="loading && loadingMode === 'general_knowledge'"
+            :disabled="loading"
+            @click="requestGeneralKnowledgeAnswer"
+          >
+            {{
+              fallbackError
+                ? "重试 DeepSeek 通用知识回答"
+                : "使用 DeepSeek 通用知识回答"
+            }}
+          </el-button>
         </div>
       </div>
 
@@ -128,6 +176,7 @@
 
         <!-- 问题输入框 -->
         <el-input
+          ref="queryInputRef"
           v-model="query"
           type="textarea"
           :autosize="{ minRows: 2, maxRows: 4 }"
@@ -256,7 +305,7 @@
             v-if="currentKnowledgeSource === 'generic_knowledge'"
             class="no-evidence-hint"
           >
-            本轮回答使用通用知识，不代表论文原文或论文证据。
+            DeepSeek 通用知识回答 · 未经本地论文证据验证
           </div>
 
           <!-- 只有明确相关时才显示证据 -->
@@ -345,6 +394,7 @@ import { chatWithAgent, fetchPapers, type ChatHistoryMessage } from '@/api/paper
 interface Message {
   role: 'user' | 'ai' | 'imported'
   content: string
+  knowledge_source?: 'paper_evidence' | 'generic_knowledge'
 }
 
 interface Paper {
@@ -379,19 +429,19 @@ const router = useRouter()
 
 // 检查聊天记录格式
 const isMessage = (value: unknown): value is Message => {
-  if (!value || typeof value !== 'object') {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
     return false
   }
 
   const message = value as Record<string, unknown>
 
   return (
-    ['user', 'ai', 'imported'].includes(String(message.role))
+    (message.role === 'user' || message.role === 'ai' || message.role === 'imported')
     && typeof message.content === 'string'
   )
 }
 
-// 读取本地聊天记录
+// 读取本地聊天记录，兼容旧的数组格式与带 messages 字段的包装格式
 const loadStoredMessages = (): Message[] => {
   try {
     const stored = localStorage.getItem(MESSAGE_STORAGE_KEY)
@@ -401,15 +451,38 @@ const loadStoredMessages = (): Message[] => {
     }
 
     const parsed: unknown = JSON.parse(stored)
+    const storedMessages = Array.isArray(parsed)
+      ? parsed
+      : (
+          parsed
+          && typeof parsed === 'object'
+          && Array.isArray((parsed as { messages?: unknown }).messages)
+        )
+        ? (parsed as { messages: unknown[] }).messages
+        : []
 
-    if (!Array.isArray(parsed) || !parsed.every(isMessage)) {
-      throw new Error('本地聊天记录格式无效')
-    }
-
-    return parsed
+    return storedMessages
+      .filter(isMessage)
+      .map((message) => {
+        const knowledgeSource =
+          message.role === 'ai'
+            ? (
+                message.knowledge_source === 'generic_knowledge'
+                || message.content.startsWith(
+                  '【通用知识解释（非论文证据）】'
+                )
+              )
+              ? 'generic_knowledge'
+              : 'paper_evidence'
+            : undefined
+        return {
+          role: message.role,
+          content: message.content,
+          ...(knowledgeSource ? { knowledge_source: knowledgeSource } : {}),
+        }
+      })
   } catch (error) {
     console.error('读取本地聊天记录失败', error)
-    ElMessage.error('读取本地聊天记录失败，请检查浏览器存储。')
     return []
   }
 }
@@ -437,12 +510,20 @@ const requestState = ref<RequestState>('idle')
 const requestError = ref('')
 const loadingElapsedMs = ref(0)
 const lastResponseDurationMs = ref<number | null>(null)
+const loadingMode = ref<'local_evidence' | 'general_knowledge'>(
+  'local_evidence',
+)
+const fallbackError = ref('')
+const lastSubmittedQuestion = ref('')
+const lastSubmittedPaperId = ref<number | undefined>(undefined)
+const lastSubmittedHistory = ref<ChatHistoryMessage[]>([])
 let loadingStartedAt = 0
 let loadingTimer: ReturnType<typeof setInterval> | null = null
 
 const messages = ref<Message[]>(loadStoredMessages())
 
 const chatHistoryRef = ref<HTMLElement | null>(null)
+const queryInputRef = ref<{ focus: () => void } | null>(null)
 
 const importDialogVisible = ref(false)
 const importedText = ref('')
@@ -465,18 +546,54 @@ const currentKnowledgeSource = ref<
 
 const activeEvidence = ref<string[]>(['0'])
 
-const promptSuggestions = [
-  '总结当前论文库中最常讨论的研究问题',
-  '比较这些论文使用的主要方法和实验设置',
-  '哪些证据支持论文中的核心结论？',
+const researchPromptQuestions = [
+  '请概括本地论文库中当前检索到的相关论文分别研究了什么问题、采用了什么方法，并总结能够从论文证据中确认的主要观点。',
+  '请比较本地论文库中同一研究方向的相关论文，分析各论文采用的具体研究方法。请区分真正的跨论文方法比较、单篇论文的方法描述，以及当前证据不足的部分。',
+  '请整理相关论文明确报告的研究局限和未来工作，并区分作者原文明确提出的内容与根据现有证据推导的研究线索。',
 ]
-const compactPrompts = ['总结核心观点', '比较研究方法', '查找证据局限']
+const promptSuggestions = researchPromptQuestions
+const compactPrompts = researchPromptQuestions
+
+const latestAiMessage = computed(() =>
+  [...messages.value]
+    .reverse()
+    .find((message) => message.role === 'ai'),
+)
+
+const canUseGeneralFallback = computed(() => {
+  if (
+    !lastSubmittedQuestion.value
+    || currentKnowledgeSource.value !== 'paper_evidence'
+  ) {
+    return false
+  }
+  if (
+    currentIsRelevant.value === false
+    || currentContexts.value.length === 0
+  ) {
+    return true
+  }
+  const answer = latestAiMessage.value?.content || ''
+  return [
+    '当前证据不足',
+    '当前检索证据不足',
+    '不足以确定',
+    '未找到相关证据',
+    '没有找到相关证据',
+  ].some((marker) => answer.includes(marker))
+})
 
 const selectedScopeLabel = computed(() =>
   selectedPaperId.value === ''
     ? '全库联合检索'
     : paperList.value.find((paper) => paper.id === Number(selectedPaperId.value))?.title
       || '单篇论文检索',
+)
+
+const loadingTitle = computed(() =>
+  loadingMode.value === 'general_knowledge'
+    ? '正在调用 DeepSeek 生成通用知识回答'
+    : '正在检索本地论文并生成回答',
 )
 
 const requestStateLabel = computed(() => {
@@ -487,11 +604,19 @@ const requestStateLabel = computed(() => {
 })
 
 const requestStateDetail = computed(() => {
-  if (requestState.value === 'loading') return `${selectedScopeLabel.value} · ${loadingElapsedText.value}`;
+  if (requestState.value === 'loading') {
+    const scope = loadingMode.value === 'general_knowledge'
+      ? 'DeepSeek 通用知识回答'
+      : selectedScopeLabel.value
+    return `${scope} · ${loadingElapsedText.value}`
+  }
   if (requestState.value === 'success') {
     const duration = lastResponseDurationMs.value === null
       ? ''
       : ` · 实测 ${(lastResponseDurationMs.value / 1000).toFixed(1)} s`;
+    if (currentKnowledgeSource.value === 'generic_knowledge') {
+      return `DeepSeek 通用知识回答 · 未使用本地论文证据${duration}`
+    }
     return `${currentContexts.value.length} 条证据${duration}`;
   }
   if (requestState.value === 'error') return requestError.value || '请求未完成';
@@ -502,14 +627,22 @@ const loadingElapsedText = computed(
   () => `${(loadingElapsedMs.value / 1000).toFixed(1)} s`,
 )
 
-const loadingStage = computed(() =>
-  loadingElapsedMs.value >= 8000
+const loadingStage = computed(() => {
+  if (loadingMode.value === 'general_knowledge') {
+    return loadingElapsedMs.value >= 8000
+      ? 'DeepSeek 仍在生成回答，请保持页面打开'
+      : '正在生成未经本地论文验证的通用知识回答'
+  }
+  return loadingElapsedMs.value >= 8000
     ? '复杂检索仍在处理，请保持页面打开'
-    : '正在检索证据并组织回答',
-)
+    : '正在检索证据并组织回答'
+})
 
 // 页面加载时获取论文列表
 onMounted(async () => {
+  await nextTick()
+  queryInputRef.value?.focus()
+
   try {
     const res: any = await fetchPapers()
 
@@ -530,6 +663,16 @@ const renderMarkdown = (text: string) => {
   }
 
   return marked.parse(text)
+}
+
+const displayMessageContent = (message: Message) => {
+  if (message.knowledge_source !== 'generic_knowledge') {
+    return message.content
+  }
+  return message.content.replace(
+    /^【通用知识解释（非论文证据）】\s*/,
+    '',
+  )
 }
 
 // Enter 发送，Shift + Enter 换行
@@ -590,6 +733,11 @@ const clearConversation = async () => {
   requestState.value = 'idle'
   requestError.value = ''
   lastResponseDurationMs.value = null
+  fallbackError.value = ''
+  lastSubmittedQuestion.value = ''
+  lastSubmittedPaperId.value = undefined
+  lastSubmittedHistory.value = []
+  loadingMode.value = 'local_evidence'
   try {
     localStorage.removeItem(MESSAGE_STORAGE_KEY)
   } catch {
@@ -651,6 +799,15 @@ const sendMessage = async () => {
   }
 
   const history = buildRequestHistory()
+  const paperIdToSend =
+    selectedPaperId.value === ''
+      ? undefined
+      : Number(selectedPaperId.value)
+  lastSubmittedQuestion.value = q
+  lastSubmittedPaperId.value = paperIdToSend
+  lastSubmittedHistory.value = history
+  loadingMode.value = 'local_evidence'
+  fallbackError.value = ''
 
   // 添加用户消息
   messages.value.push({
@@ -676,16 +833,11 @@ const sendMessage = async () => {
   scrollToBottom()
 
   try {
-    // 空字符串表示全库检索
-    const paperIdToSend =
-      selectedPaperId.value === ''
-        ? undefined
-        : Number(selectedPaperId.value)
-
     const res: any = await chatWithAgent(
       q,
       paperIdToSend,
-      history
+      history,
+      'auto',
     )
 
     // 兼容直接返回和 Axios data 包装两种情况
@@ -695,9 +847,15 @@ const sendMessage = async () => {
         : (res?.data || res)
 
     // 添加 AI 回答
+    const knowledgeSource =
+      data.knowledge_source === 'generic_knowledge'
+        ? 'generic_knowledge'
+        : 'paper_evidence'
+
     messages.value.push({
       role: 'ai',
-      content: data.answer || '未获取到回答'
+      content: data.answer || '未获取到回答',
+      knowledge_source: knowledgeSource,
     })
 
     persistMessages(messages.value)
@@ -710,10 +868,7 @@ const sendMessage = async () => {
     // 只有后端明确返回 true 才展示证据
     currentIsRelevant.value =
       data.is_relevant === true
-    currentKnowledgeSource.value =
-      data.knowledge_source === 'generic_knowledge'
-        ? 'generic_knowledge'
-        : 'paper_evidence'
+    currentKnowledgeSource.value = knowledgeSource
 
     currentContexts.value =
       currentIsRelevant.value && Array.isArray(data.contexts)
@@ -730,11 +885,12 @@ const sendMessage = async () => {
   } catch (error) {
     console.error('智能问答请求失败', error)
 
-    ElMessage.error(
-      '请求失败，请检查网络或后端日志。'
-    )
+    const message = error instanceof Error && error.message
+      ? error.message
+      : '请求失败，请检查网络或后端日志。'
+    ElMessage.error(message)
     requestState.value = 'error'
-    requestError.value = error instanceof Error ? error.message : '请求失败'
+    requestError.value = message
 
     messages.value.push({
       role: 'ai',
@@ -748,12 +904,76 @@ const sendMessage = async () => {
     currentContexts.value = []
     currentIsRelevant.value = null
     currentKnowledgeSource.value = null
+    fallbackError.value = message
 
   } finally {
     stopLoadingClock()
     lastResponseDurationMs.value = loadingElapsedMs.value
     loading.value = false
     scrollToBottom()
+  }
+}
+
+const focusForFollowup = () => {
+  queryInputRef.value?.focus()
+  void scrollToBottom()
+}
+
+const requestGeneralKnowledgeAnswer = async () => {
+  const question = lastSubmittedQuestion.value.trim()
+  if (!question || loading.value) {
+    return
+  }
+
+  loading.value = true
+  loadingMode.value = 'general_knowledge'
+  requestState.value = 'loading'
+  requestError.value = ''
+  fallbackError.value = ''
+  startLoadingClock()
+  void scrollToBottom()
+
+  try {
+    const res: any = await chatWithAgent(
+      question,
+      lastSubmittedPaperId.value,
+      lastSubmittedHistory.value,
+      'general_knowledge',
+    )
+    const data: ChatResponse =
+      res?.answer
+        ? res
+        : (res?.data || res)
+
+    messages.value.push({
+      role: 'ai',
+      content: data.answer || '未获取到回答',
+      knowledge_source: 'generic_knowledge',
+    })
+    persistMessages(messages.value)
+
+    currentSteps.value = Array.isArray(data.steps)
+      ? data.steps
+      : []
+    currentContexts.value = []
+    currentIsRelevant.value = data.is_relevant === true
+    currentKnowledgeSource.value = 'generic_knowledge'
+    activeEvidence.value = []
+    requestState.value = 'success'
+  } catch (error) {
+    console.error('DeepSeek 通用知识回答失败', error)
+    const message = error instanceof Error && error.message
+      ? error.message
+      : 'DeepSeek 通用知识回答失败，请稍后重试。'
+    fallbackError.value = message
+    requestState.value = 'error'
+    requestError.value = message
+    ElMessage.error(message)
+  } finally {
+    stopLoadingClock()
+    lastResponseDurationMs.value = loadingElapsedMs.value
+    loading.value = false
+    void scrollToBottom()
   }
 }
 
@@ -1112,20 +1332,22 @@ onUnmounted(() => {
 }
 
 .quick-prompts {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin-bottom: 9px;
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 5px;
+  margin-bottom: 10px;
 }
 
 .quick-prompts button {
-  padding: 3px 8px;
+  padding: 6px 9px;
   color: var(--color-text-secondary);
+  text-align: left;
   cursor: pointer;
   background: var(--color-bg-subtle);
   border: 1px solid transparent;
-  border-radius: var(--radius-pill);
-  font-size: 10px;
+  border-radius: var(--radius-sm);
+  font-size: 11px;
+  line-height: 1.45;
 }
 
 .quick-prompts button:hover {
@@ -1277,6 +1499,56 @@ onUnmounted(() => {
   padding: 8px 0;
 }
 
+.general-answer-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 8px;
+  margin: 0 0 9px;
+  color: var(--color-warning);
+  background: var(--color-warning-soft);
+  border-radius: var(--radius-pill);
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.general-fallback-callout {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 20px;
+  padding: 16px 24px;
+  background: var(--color-warning-soft);
+  border-top: 1px solid var(--color-border-subtle);
+}
+
+.general-fallback-callout > div:first-child {
+  min-width: 0;
+}
+
+.general-fallback-callout strong {
+  color: var(--color-text-primary);
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.general-fallback-callout p {
+  margin: 4px 0 0;
+  color: var(--color-text-secondary);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.general-fallback-callout .fallback-error {
+  color: var(--color-danger);
+}
+
+.fallback-actions {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 8px;
+}
+
 .qa-container :deep(.el-collapse) {
   border-color: var(--color-border-subtle);
 }
@@ -1341,6 +1613,17 @@ onUnmounted(() => {
 
   .scope-summary {
     margin: 5px 0 0;
+  }
+
+  .general-fallback-callout,
+  .fallback-actions {
+    align-items: stretch;
+    flex-direction: column;
+  }
+
+  .fallback-actions :deep(.el-button) {
+    width: 100%;
+    margin-left: 0;
   }
 }
 </style>

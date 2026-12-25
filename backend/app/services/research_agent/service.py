@@ -300,6 +300,7 @@ def update_research_plan(
     candidate = PlannerPlan(
         analysis=PlannerAnalysis(
             topic=request.topic,
+            search_query=current.search_query,
             research_question=request.research_question,
             time_range=request.time_range,
             analysis_dimensions=request.analysis_dimensions,
@@ -369,6 +370,7 @@ def confirm_research_plan(
             PlannerPlan(
                 analysis=PlannerAnalysis(
                     topic=plan.topic,
+                    search_query=plan.search_query,
                     research_question=plan.research_question,
                     time_range=plan.time_range,
                     analysis_dimensions=plan.analysis_dimensions,

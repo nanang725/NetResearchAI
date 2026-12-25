@@ -4,6 +4,11 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from app.schemas.knowledge_graph import (
+    KnowledgeNodeType,
+    KnowledgeRelationType,
+)
+
 
 class AgentBudgetRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -132,9 +137,25 @@ class PlannerAnalysis(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     topic: str = Field(min_length=1, max_length=200)
+    search_query: str | None = Field(
+        default=None,
+        min_length=2,
+        max_length=200,
+        description=(
+            "简短、可独立用于论文检索的主题词；不得包含编号任务、"
+            "操作要求或完整研究指令。"
+        ),
+    )
     research_question: str = Field(min_length=1, max_length=1000)
     time_range: str | None = Field(default=None, max_length=255)
     analysis_dimensions: list[str] = Field(default_factory=list, max_length=8)
+
+    @field_validator("search_query")
+    @classmethod
+    def normalize_search_query(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return " ".join(value.split())
 
 
 class PlannerPlan(BaseModel):
@@ -156,6 +177,7 @@ class ValidatedPlan(BaseModel):
 
     version: int = Field(ge=1)
     topic: str
+    search_query: str | None = Field(default=None, max_length=200)
     research_question: str
     time_range: str | None = None
     analysis_dimensions: list[str] = Field(default_factory=list)
@@ -193,7 +215,14 @@ class InspectLocalLibraryOutput(BaseModel):
 class SearchLocalPapersInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    query: str = Field(min_length=2, max_length=500)
+    query: str = Field(
+        min_length=2,
+        max_length=500,
+        description=(
+            "简短、可直接用于论文检索的主题词；不得直接传入完整研究任务、"
+            "编号步骤或操作要求。"
+        ),
+    )
     limit: int = Field(default=5, ge=1, le=10)
     paper_ids: list[int] = Field(default_factory=list, max_length=10)
 
@@ -237,6 +266,27 @@ class ComparePapersInput(BaseModel):
         ):
             raise ValueError("paper_ids 只能包含正整数。")
         return value
+
+
+class SinglePaperAnalysisInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    paper_id: int = Field(gt=0)
+    topic: str = Field(min_length=3, max_length=200)
+    focus_query: str = Field(default="", max_length=300)
+    research_question: str = Field(default="", max_length=1000)
+    include_future_work: bool = True
+    evidence_chunk_ids: list[int] = Field(default_factory=list, max_length=20)
+
+    @field_validator("evidence_chunk_ids")
+    @classmethod
+    def validate_evidence_chunk_ids(cls, value: list[int]) -> list[int]:
+        if any(
+            isinstance(item, bool) or not isinstance(item, int) or item <= 0
+            for item in value
+        ):
+            raise ValueError("evidence_chunk_ids 只能包含正整数。")
+        return list(dict.fromkeys(value))
 
 
 class CitationGraphInput(BaseModel):
@@ -297,6 +347,33 @@ class SourceCandidate(BaseModel):
     content_hash: str | None = Field(default=None, max_length=64)
     excerpt: str = Field(min_length=1, max_length=10000)
     source_url: str | None = Field(default=None, max_length=1024)
+    relevance_status: Literal[
+        "direct",
+        "partial",
+        "uncertain",
+        "irrelevant",
+        "unassessed",
+    ] | None = "unassessed"
+    relevance_confidence: float | None = Field(default=None, ge=0, le=1)
+    relevance_reason: str | None = Field(default=None, max_length=1000)
+    relevance_method: str | None = Field(default=None, max_length=80)
+    evidence_purpose: Literal[
+        "claim_evidence",
+        "reference_metadata",
+        "graph_structure",
+        "navigation_aid",
+    ] = "navigation_aid"
+    report_eligible: bool = False
+    source_integrity: Literal[
+        "valid",
+        "invalid",
+        "unverified",
+    ] = "unverified"
+    citation_label: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=64,
+    )
 
 
 class ToolErrorInfo(BaseModel):
@@ -388,6 +465,9 @@ class SearchLocalPapersOutput(BaseModel):
     source: Literal["local_hybrid_retrieval"]
     sources: list[SourceCandidate]
     result_paper_ids: list[int]
+    relevant_paper_ids: list[int] = Field(default_factory=list)
+    uncertain_paper_ids: list[int] = Field(default_factory=list)
+    relevance_summary: dict[str, Any] = Field(default_factory=dict)
 
 
 class SearchArxivOutput(BaseModel):
@@ -412,6 +492,20 @@ class ComparePapersOutput(BaseModel):
     llm_diagnostics: list[dict[str, Any]] = Field(default_factory=list)
 
 
+class SinglePaperAnalysisOutput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    topic: str
+    paper_id: int = Field(gt=0)
+    selected_paper_ids: list[int] = Field(min_length=1, max_length=1)
+    analysis: dict[str, Any]
+    source: Literal["traceable_single_paper_analysis"]
+    sources: list[SourceCandidate]
+    result_count: int = Field(ge=0)
+    analysis_mode: Literal["llm", "deterministic"]
+    llm_diagnostics: list[dict[str, Any]] = Field(default_factory=list)
+
+
 class CitationGraphOutput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -426,9 +520,41 @@ class KnowledgeGraphInput(BaseModel):
 
     query: str = Field(default="", max_length=300)
     paper_id: int | None = Field(default=None, gt=0)
-    node_types: list[str] = Field(default_factory=list, max_length=8)
-    relation_types: list[str] = Field(default_factory=list, max_length=12)
+    node_types: list[KnowledgeNodeType] = Field(
+        default_factory=list,
+        max_length=8,
+    )
+    relation_types: list[KnowledgeRelationType] = Field(
+        default_factory=list,
+        max_length=12,
+    )
     limit: int = Field(default=100, ge=1, le=300)
+
+    @field_validator("node_types", mode="before")
+    @classmethod
+    def normalize_node_types(cls, value):
+        if value is None:
+            return []
+        if not isinstance(value, list):
+            return value
+        if any(not isinstance(item, str) for item in value):
+            return value
+        return list(
+            dict.fromkeys(item.strip().casefold() for item in value)
+        )
+
+    @field_validator("relation_types", mode="before")
+    @classmethod
+    def normalize_relation_types(cls, value):
+        if value is None:
+            return []
+        if not isinstance(value, list):
+            return value
+        if any(not isinstance(item, str) for item in value):
+            return value
+        return list(
+            dict.fromkeys(item.strip().upper() for item in value)
+        )
 
 
 class KnowledgeMethodComparisonInput(BaseModel):
@@ -498,6 +624,12 @@ class ReportSection(BaseModel):
     heading: str
     content: str
     citation_ids: list[str]
+    claim_kind: Literal[
+        "paper_evidence",
+        "agent_synthesis",
+        "scope_explanation",
+    ] = "paper_evidence"
+    evidence_status: Literal["verified", "partial", "missing"] = "verified"
 
 
 class ReportModelOutput(BaseModel):

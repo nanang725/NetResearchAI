@@ -1,3 +1,4 @@
+import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
 from threading import Event, Thread
@@ -57,6 +58,11 @@ from app.services.ingestion_service import (
     run_import_worker,
 )
 from app.services.research_agent.worker import run_research_agent_dispatcher
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(name)s %(message)s",
+)
 
 settings = get_settings()
 

@@ -31,6 +31,7 @@ class ReviewCoverage(BaseModel):
     paper_id: int
     title: str
     evidence_count: int
+    topic_evidence_count: int = 0
     status: Literal["covered", "insufficient_evidence"]
 
 

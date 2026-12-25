@@ -95,6 +95,7 @@ export interface ReviewPaperCoverage {
   paper_id: number;
   title: string;
   evidence_count: number;
+  topic_evidence_count?: number;
   status: "covered" | "insufficient_evidence";
 }
 

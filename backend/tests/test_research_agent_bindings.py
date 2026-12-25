@@ -56,6 +56,100 @@ def test_resolves_nested_dict_and_array_paths_without_eval():
     assert captured.value.code == "AGENT_BINDING_INVALID_PATH"
 
 
+def test_resolves_nested_selected_paper_id_without_changing_data_shape():
+    resolved = resolve_node_input(
+        tool_name="generate_research_outline",
+        node_id="outline",
+        original_arguments={"topic": "network fault diagnosis"},
+        bindings={
+            "paper_id": NodeInputBinding(
+                source_node_id="compare",
+                output_key="data.selected_paper_ids.0",
+            )
+        },
+        dependencies=["compare"],
+        node_statuses={"compare": "completed"},
+        completed_outputs={
+            "compare": {
+                "selected_paper_ids": [16, 15],
+                "data": {"selected_paper_ids": [16, 15]},
+            }
+        },
+        registry=TOOL_REGISTRY,
+    )
+
+    assert resolved.arguments["paper_id"] == 16
+
+
+def test_resolves_nested_result_paper_id_without_changing_data_shape():
+    resolved = resolve_node_input(
+        tool_name="get_paper_structure",
+        node_id="structure",
+        original_arguments={
+            "max_pages": 5,
+            "max_elements_per_page": 10,
+            "include_text": True,
+        },
+        bindings={
+            "paper_id": NodeInputBinding(
+                source_node_id="search",
+                output_key="data.result_paper_ids.0",
+            )
+        },
+        dependencies=["search"],
+        node_statuses={"search": "completed"},
+        completed_outputs={
+            "search": {
+                "result_paper_ids": [16, 15],
+                "data": {"result_paper_ids": [16, 15]},
+            }
+        },
+        registry=TOOL_REGISTRY,
+    )
+
+    assert resolved.arguments["paper_id"] == 16
+
+
+@pytest.mark.parametrize(
+    ("output", "output_key", "expected_code"),
+    [
+        (
+            {"data": {"nodes": [{"name": "real"}]}},
+            "data.entities.0.name",
+            "AGENT_BINDING_FIELD_NOT_FOUND",
+        ),
+        (
+            {"data": {"nodes": []}},
+            "data.nodes.0.name",
+            "AGENT_BINDING_INDEX_OUT_OF_RANGE",
+        ),
+        (
+            {"data": {"selected_paper_ids": []}},
+            "data.selected_paper_ids.0",
+            "AGENT_BINDING_INDEX_OUT_OF_RANGE",
+        ),
+        (
+            {"data": {"result_paper_ids": []}},
+            "data.result_paper_ids.0",
+            "AGENT_BINDING_INDEX_OUT_OF_RANGE",
+        ),
+        (
+            {"data": {"nodes": [{"label": "real"}]}},
+            "data.nodes.0.name",
+            "AGENT_BINDING_FIELD_NOT_FOUND",
+        ),
+    ],
+)
+def test_missing_entity_fields_fail_as_controlled_binding_errors(
+    output,
+    output_key,
+    expected_code,
+):
+    with pytest.raises(BindingResolutionError) as captured:
+        resolve_output_path(output, output_key)
+    assert captured.value.code == expected_code
+
+
 @pytest.mark.parametrize(
     ("source", "statuses", "dependencies", "outputs", "binding", "expected_code"),
     [

@@ -375,6 +375,206 @@ def test_review_searches_each_selected_paper_independently(
     assert "路由方法比较" in llm.calls[0]["messages"][-1]["content"]
 
 
+def test_conclusion_retrieval_includes_section_and_adjacent_context(
+    isolated_environment,
+    monkeypatch,
+):
+    factory = isolated_environment["session_factory"]
+    first_id, first_chunks = _add_paper_with_chunks(
+        factory,
+        "Conclusion Section Paper",
+        [
+            "Topic method evidence only.",
+            "Conclusion",
+            "The proposed method reduces queuing latency",
+            "and improves fairness across competing flows.",
+            "References and unrelated material.",
+        ],
+    )
+    second_id, second_chunks = _add_paper_with_chunks(
+        factory,
+        "Abstract Finding Paper",
+        [
+            "Topic method evidence only.",
+            "Abstract",
+            "Our findings show that the mechanism stabilizes traffic.",
+        ],
+    )
+    search = Mock(
+        side_effect=lambda **kwargs: [
+            _search_result(
+                kwargs["paper_id"],
+                (
+                    first_chunks[0]
+                    if kwargs["paper_id"] == first_id
+                    else second_chunks[0]
+                ),
+                1,
+                "Topic method evidence only.",
+            )
+        ]
+    )
+    monkeypatch.setattr(
+        literature_review_service,
+        "search_chunks_hybrid",
+        search,
+    )
+    db = factory()
+    try:
+        papers, evidence, coverage, _ = (
+            literature_review_service.collect_review_evidence(
+                db,
+                [first_id, second_id],
+                "conclusions",
+                include_future_work=False,
+            )
+        )
+        dimension_map = (
+            literature_review_service._dimension_evidence_map(
+                evidence,
+                papers,
+            )
+        )
+        conclusion_by_chunk = {
+            item["chunk_id"]: item
+            for item in evidence
+        }
+        first_accepted = [
+            item["chunk_id"]
+            for item in dimension_map["conclusions"][first_id]
+        ]
+        second_accepted = [
+            item["chunk_id"]
+            for item in dimension_map["conclusions"][second_id]
+        ]
+
+        assert first_chunks[0] not in first_accepted
+        assert first_chunks[1] not in conclusion_by_chunk
+        assert set(first_accepted) == {
+            first_chunks[2],
+            first_chunks[3],
+        }
+        assert second_chunks[1] not in conclusion_by_chunk
+        assert set(second_accepted) == {second_chunks[2]}
+        assert conclusion_by_chunk[first_chunks[2]]["retrieval_purpose"] == (
+            "conclusion_adjacent_context"
+        )
+        assert conclusion_by_chunk[first_chunks[2]]["dimension_hints"] == [
+            "conclusions"
+        ]
+        assert conclusion_by_chunk[first_chunks[2]]["page_number"] == 3
+        assert "reduces queuing latency" in (
+            conclusion_by_chunk[first_chunks[2]]["evidence"]
+        )
+        assert conclusion_by_chunk[first_chunks[3]]["retrieval_purpose"] == (
+            "conclusion_adjacent_context"
+        )
+        assert "improves fairness" in (
+            conclusion_by_chunk[first_chunks[3]]["evidence"]
+        )
+        assert conclusion_by_chunk[first_chunks[2]]["paper_id"] == first_id
+        coverage_by_paper = {
+            item["paper_id"]: item for item in coverage
+        }
+        assert coverage_by_paper[first_id]["evidence_count"] == 3
+        assert coverage_by_paper[first_id]["topic_evidence_count"] == 1
+        assert coverage_by_paper[second_id]["evidence_count"] == 2
+        assert coverage_by_paper[second_id]["topic_evidence_count"] == 1
+    finally:
+        db.close()
+
+
+def test_explicit_conclusion_is_prioritized_over_generic_finding_markers():
+    papers = [
+        SimpleNamespace(id=14),
+        SimpleNamespace(id=18),
+    ]
+    evidence = [
+        {
+            "citation_id": 1,
+            "paper_id": 14,
+            "evidence": (
+                "Finding the optimal operating point motivated the work."
+            ),
+        },
+        {
+            "citation_id": 2,
+            "paper_id": 14,
+            "evidence": (
+                "Abstract: This survey presents TCP congestion control "
+                "methods."
+            ),
+        },
+        {
+            "citation_id": 3,
+            "paper_id": 14,
+            "evidence": (
+                "VIII. CONCLUSION\nIn this work we present a survey of "
+                "congestion control."
+            ),
+        },
+        {
+            "citation_id": 4,
+            "paper_id": 18,
+            "evidence": (
+                "This work describes finding a practical congestion "
+                "algorithm."
+            ),
+        },
+        {
+            "citation_id": 5,
+            "paper_id": 18,
+            "evidence": (
+                "Mitigating bufferbloat. CONCLUSION Rethinking congestion "
+                "control pays big dividends."
+            ),
+        },
+        {
+            "citation_id": 6,
+            "paper_id": 18,
+            "evidence": "BBR estimates bottleneck bandwidth and minimum RTT.",
+            "dimension_hints": ["conclusions"],
+            "retrieval_purpose": "conclusion_adjacent_context",
+        },
+    ]
+
+    mapped = literature_review_service._dimension_evidence_map(
+        evidence,
+        papers,
+    )
+
+    assert [
+        item["citation_id"]
+        for item in mapped["conclusions"][14]
+    ] == [3, 2, 1]
+    assert [
+        item["citation_id"]
+        for item in mapped["conclusions"][18]
+    ] == [5, 6, 4]
+
+
+def test_non_conclusion_dimensions_keep_two_evidence_cap():
+    paper = SimpleNamespace(id=14)
+    evidence = [
+        {
+            "citation_id": index,
+            "paper_id": paper.id,
+            "evidence": f"Method {index}: a distinct congestion approach.",
+        }
+        for index in range(1, 4)
+    ]
+
+    mapped = literature_review_service._dimension_evidence_map(
+        evidence,
+        [paper],
+    )
+
+    assert [
+        item["citation_id"]
+        for item in mapped["methods"][paper.id]
+    ] == [1, 2]
+
+
 def test_review_five_papers_and_selection_validation(
     isolated_environment,
     monkeypatch,

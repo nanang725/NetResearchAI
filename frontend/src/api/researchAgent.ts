@@ -246,6 +246,29 @@ export interface ResearchAgentToolCatalogItem {
   output_schema: Record<string, unknown>;
 }
 
+export type ResearchAgentClaimKind =
+  | "paper_evidence"
+  | "agent_synthesis"
+  | "scope_explanation";
+
+export type ResearchAgentEvidenceStatus =
+  | "verified"
+  | "partial"
+  | "missing";
+
+export interface ResearchAgentReportSource {
+  source_id?: string;
+  source_type?: string;
+  paper_id?: number | null;
+  page_number?: number | null;
+  chunk_id?: number | null;
+  arxiv_id?: string | null;
+  title?: string | null;
+  evidence_status?: ResearchAgentEvidenceStatus;
+  relevance_status?: string;
+  relevance_reason?: string | null;
+}
+
 export interface ResearchAgentReport {
   run_id: string;
   status: string;
@@ -258,11 +281,22 @@ export interface ResearchAgentReport {
         heading: string;
         content: string;
         citation_ids: string[];
+        claim_kind?: ResearchAgentClaimKind;
+        evidence_status?: ResearchAgentEvidenceStatus;
       }>;
       limitations: string;
     };
     markdown?: string;
-    sources?: Array<Record<string, unknown>>;
+    sources?: ResearchAgentReportSource[];
+    evidence_quality?: {
+      verified_source_ids?: string[];
+      partial_source_ids?: string[];
+      missing?: Array<{
+        description: string;
+        node_key?: string | null;
+        status?: string;
+      }>;
+    };
     plan_version?: number;
     replan_count?: number;
     generation_mode?: "llm" | "fallback";

@@ -13,14 +13,68 @@
 
     <section class="search-panel page-card">
       <form class="query-form" @submit.prevent="handleSearch">
-        <el-input
-          v-model="query"
-          size="large"
-          clearable
-          :prefix-icon="Search"
-          placeholder="输入研究主题、方法、结论或原文关键词"
-          @keyup.enter="handleSearch"
-        />
+        <div
+          class="query-input-wrap"
+          @mouseenter="openHistory"
+          @mouseleave="historyOpen = false"
+        >
+          <el-input
+            v-model="query"
+            size="large"
+            clearable
+            :prefix-icon="Search"
+            placeholder="输入研究主题、方法、结论或原文关键词"
+            aria-label="检索词"
+            aria-controls="search-history-panel"
+            :aria-expanded="historyOpen && searchHistory.length > 0"
+            @focus="openHistory"
+            @blur="historyOpen = false"
+            @keyup.enter="handleSearch"
+          />
+          <div
+            v-if="historyOpen && searchHistory.length"
+            id="search-history-panel"
+            class="search-history-panel"
+            role="listbox"
+            aria-label="最近检索"
+            @mousedown.prevent
+          >
+            <div class="history-header">
+              <span>最近检索</span>
+              <el-button
+                link
+                type="primary"
+                native-type="button"
+                @click="clearHistory"
+              >
+                清空
+              </el-button>
+            </div>
+            <div
+              v-for="item in searchHistory"
+              :key="item"
+              class="history-row"
+            >
+              <button
+                type="button"
+                class="history-query"
+                role="option"
+                @click="searchFromHistory(item)"
+              >
+                {{ item }}
+              </button>
+              <el-button
+                link
+                type="danger"
+                native-type="button"
+                :aria-label="`删除历史检索：${item}`"
+                @click.stop="removeHistoryItem(item)"
+              >
+                删除
+              </el-button>
+            </div>
+          </div>
+        </div>
         <el-button
           type="primary"
           size="large"
@@ -113,8 +167,34 @@
                 score {{ retrievalScore(item) }}
               </span>
             </div>
-            <h4>{{ item.paper_title }}</h4>
-            <p class="evidence-text">{{ item.text }}</p>
+            <h4 class="evidence-title">
+              <template
+                v-for="(segment, segmentIndex) in highlightSegments(item.paper_title)"
+                :key="segmentIndex"
+              >
+                <mark
+                  v-if="segment.highlighted"
+                  class="search-highlight"
+                >
+                  {{ segment.text }}
+                </mark>
+                <template v-else>{{ segment.text }}</template>
+              </template>
+            </h4>
+            <p class="evidence-text">
+              <template
+                v-for="(segment, segmentIndex) in highlightSegments(item.text)"
+                :key="segmentIndex"
+              >
+                <mark
+                  v-if="segment.highlighted"
+                  class="search-highlight"
+                >
+                  {{ segment.text }}
+                </mark>
+                <template v-else>{{ segment.text }}</template>
+              </template>
+            </p>
             <div class="evidence-actions">
               <span class="muted">
                 {{ item.retrieval_sources?.join(" + ") || "本地混合检索" }}
@@ -157,6 +237,13 @@ import { ElMessage } from "element-plus";
 import { Search } from "@element-plus/icons-vue";
 import { searchPapers } from "@/api/papers";
 import { ApiError } from "@/api/http";
+import {
+  addSearchHistoryItem,
+  clearSearchHistory,
+  loadSearchHistory,
+  removeSearchHistoryItem,
+} from "@/utils/searchHistory";
+import { highlightSearchText } from "@/utils/searchHighlight";
 
 interface SearchEvidence {
   chunk_id: number;
@@ -181,6 +268,8 @@ const elapsedMs = ref<number | null>(null);
 const showFilters = ref(false);
 const paperFilter = ref<number | null>(null);
 const sortMode = ref<"relevance" | "title" | "page">("relevance");
+const searchHistory = ref<string[]>(loadSearchHistory());
+const historyOpen = ref(false);
 const examples = ["retrieval augmented generation", "网络流量", "Transformer"];
 
 const resultPapers = computed(() => {
@@ -244,6 +333,10 @@ function retrievalScore(item: SearchEvidence): string {
     : "";
 }
 
+function highlightSegments(text: string) {
+  return highlightSearchText(text, query.value);
+}
+
 async function handleSearch() {
   const currentQuery = query.value.trim();
   if (!currentQuery || loading.value) {
@@ -260,6 +353,10 @@ async function handleSearch() {
   try {
     const response = await searchPapers(currentQuery);
     results.value = extractResults(response.data);
+    searchHistory.value = addSearchHistoryItem(
+      searchHistory.value,
+      currentQuery,
+    );
   } catch (error) {
     results.value = [];
     errorMessage.value = error instanceof ApiError
@@ -274,6 +371,26 @@ async function handleSearch() {
 function searchExample(example: string) {
   query.value = example;
   void handleSearch();
+}
+
+function openHistory() {
+  historyOpen.value = searchHistory.value.length > 0;
+}
+
+function searchFromHistory(item: string) {
+  query.value = item;
+  historyOpen.value = false;
+  void handleSearch();
+}
+
+function removeHistoryItem(item: string) {
+  searchHistory.value = removeSearchHistoryItem(searchHistory.value, item);
+  historyOpen.value = searchHistory.value.length > 0;
+}
+
+function clearHistory() {
+  searchHistory.value = clearSearchHistory();
+  historyOpen.value = false;
 }
 
 function openEvidence(item: SearchEvidence) {
@@ -295,11 +412,18 @@ onMounted(() => {
 
 <style scoped>
 .search-page {
+  --search-highlight-bg: rgba(243, 201, 86, 0.34);
+
   display: flex;
   flex-direction: column;
   gap: 16px;
   max-width: 1120px;
   margin: 0 auto;
+}
+
+:global(html.dark) .search-page,
+:global(html[data-theme="dark"]) .search-page {
+  --search-highlight-bg: rgba(224, 177, 69, 0.28);
 }
 
 .search-hero {
@@ -329,9 +453,83 @@ onMounted(() => {
   gap: 8px;
 }
 
+.query-input-wrap {
+  position: relative;
+  min-width: 0;
+}
+
+.query-input-wrap :deep(.el-input) {
+  width: 100%;
+}
+
 .query-form :deep(.el-input__wrapper),
 .query-form :deep(.el-button) {
   min-height: 44px;
+}
+
+.search-history-panel {
+  position: absolute;
+  top: 100%;
+  right: 0;
+  left: 0;
+  z-index: 30;
+  max-height: 320px;
+  padding: 6px;
+  overflow-y: auto;
+  background: var(--color-surface-overlay);
+  border: 1px solid var(--color-border-default);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-md);
+}
+
+.history-header,
+.history-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.history-header {
+  justify-content: space-between;
+  padding: 4px 8px 6px;
+  color: var(--color-text-tertiary);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.history-header :deep(.el-button) {
+  min-height: auto;
+  padding: 0;
+}
+
+.history-row {
+  padding: 0 4px 0 0;
+  border-radius: var(--radius-sm);
+}
+
+.history-row:hover {
+  background: var(--color-surface-hover);
+}
+
+.history-query {
+  min-width: 0;
+  flex: 1;
+  padding: 8px;
+  overflow: hidden;
+  color: var(--color-text-primary);
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+  background: transparent;
+  border: 0;
+  font: inherit;
+}
+
+.history-row :deep(.el-button) {
+  min-height: auto;
+  padding: 4px;
+  font-size: 11px;
 }
 
 .filter-line {
@@ -466,10 +664,19 @@ onMounted(() => {
   font-size: 10px;
 }
 
-.evidence-card h4 {
+.evidence-title {
   margin: 10px 0 8px;
   font-size: 15px;
   line-height: 1.5;
+}
+
+.search-highlight {
+  color: inherit;
+  background: var(--search-highlight-bg);
+  border-radius: 0.2em;
+  box-decoration-break: clone;
+  font-weight: 700;
+  -webkit-box-decoration-break: clone;
 }
 
 .evidence-text {

@@ -1,276 +1,508 @@
 # NetResearch AI
 
-面向计算机网络领域的科研辅助工具。本仓库用于第九届传智杯 AI 大模型创新应用挑战赛。
+**面向计算机网络与人工智能交叉研究的证据优先科研助手**
 
-## 项目阶段
+2026 第九届传智杯全国大学生数智创新与 AI 应用大赛
+AI 大模型创新应用挑战赛（个人赛）参赛作品
 
-- **v0.1.0：工程基础与可靠论文检索（已完成）**：提供论文 PDF 管理、解析、混合检索及基础问答能力。
-- **v0.2.x：文献管理、PDF 深度解析与大规模文献处理（已完成）**：包含上下文问答、可选按页 OCR、持久化批量导入任务、页级解析检查点与失败页恢复、语义相似候选、版本关系及索引一致性修复。当前仍会将整篇 PDF 内容读入内存，尚未具备端到端有界内存保证。
-- **v0.3.0：证据增强科研工作台（已完成）**：覆盖文献发现、本地引用图谱预览、多文献证据综述、学术大纲与 References、结构化阅读与翻译、CSV 数据分析。独立版本比较页面和完整科研知识图谱仍不属于该版本完成范围。
-- **v0.4.0：自主科研 Agent（正式版本）**：提供计划预览与编辑、结构化节点数据流、只读工具编排、受控动态重规划、Run 租约与心跳、Generation fencing、服务恢复、节点幂等、取消与超时控制，以及基于真实证据的结构化研究报告。
-- **v0.5.0：科研知识图谱与跨论文知识关联（开发版本）**：提供 Paper、Author、Topic、Method、Dataset、Model、Finding、Institution 实体，带页码/Chunk/证据溯源的关系图、加权 PageRank、方法比较、关系路径、研究空白探索和 Agent 只读工具接入。时间演化、外部论文实体扩展和完整领域级图谱仍不在当前完成范围。
-- **v1.0.0：完整科研 Copilot 与正式发布（规划中）**：完整写作、长期记忆、部署、权限和产品化交付。
+GitHub：<https://github.com/nanang725/NetResearchAI>
 
-现有上下文问答会将最近最多 12 条对话历史随请求传给后端，用于理解依赖上下文的追问，并在需要时轻量改写检索查询。服务端不保存持久化会话状态；这不是完整的长期记忆。基础意图识别分为五类：`paper_qa`（论文问答）、`simple_explanation`（通俗解释）、`comparative_analysis`（比较分析）、`research_assistance`（科研辅助）和 `academic_writing`（学术写作）。
+当前正式版本：**v0.5.0**
 
-回答可使用两种来源：`paper_evidence` 检索论文并依据筛选后的相关证据回答；`generic_knowledge` 不检索或引用论文证据。多轮对话默认继承上一轮回答的知识来源；用户明确要求根据论文原文或改用通用知识时，按本轮要求切换。论文证据不足时，回答规则要求明确说明，不把缺乏证据的推测包装成论文结论；没有有效相关证据时不会生成论文回答。问答接口使用现有检索与 LLM 服务，不是 LangGraph 工作流。
+## 1. 项目简介
 
-## 技术栈
+NetResearch AI 是一套面向科研阅读、检索、分析和研究交付的本地优先工作台。系统将 PDF 文献管理、结构化解析、混合检索、RAG 问答、多文献证据综述、学术写作辅助、外部文献发现、自主科研 Agent 和科研知识图谱整合在同一套前后端系统中。
 
-- 前端：Vue 3 + TypeScript + Vite + Element Plus
-- 后端：Python + FastAPI + SQLite + ChromaDB
-- PDF 解析：PyMuPDF（保留页码）
-- 检索：BM25、BGE-M3 向量检索与 RRF 融合
-- 知识图谱：SQLite 异构图节点/边、可审计规则抽取和 ECharts 交互图
-- 规划中：v1.0.0 完整科研 Copilot
+项目的核心原则是 **Evidence-first：证据优先**。论文问答、综述、Agent 报告和知识图谱节点均尽量回溯到真实论文、页码、Chunk 和原文证据。系统不通过模拟论文、伪造引用或不可追溯的结论补足结果。
 
-## 目录结构
+## 2. 项目背景与解决的问题
+
+科研人员在进行文献调研时，通常需要在 PDF 阅读器、论文数据库、笔记工具、通用聊天机器人和写作软件之间来回切换，并面对以下问题：
+
+1. PDF 内容难以结构化，表格、章节、参考文献与页码信息容易丢失。
+2. 通用大模型容易生成无法核验的论文结论。
+3. 关键词检索缺乏语义能力，纯向量检索又可能忽略精确术语。
+4. 多篇论文的方法、结果、结论和局限难以横向比较。
+5. 文献调研任务步骤多，过程难以恢复和审计。
+6. 跨论文实体、方法和关系缺乏可追溯的结构化表达。
+
+NetResearch AI 通过本地论文数据库、Chroma 向量索引、BM25 与 BGE-M3 混合检索、外部大模型和可审计任务机制，构建从“论文导入”到“证据研究交付”的完整链路。
+
+## 3. 建设目标
+
+- 保留论文页码、Chunk、原文和参考文献，避免脱离证据的问答。
+- 将本地全文检索与外部学术来源检索明确区分。
+- 支持多文献比较和结构化综述，而不是只生成单篇摘要。
+- 为研究 Agent 提供可编辑计划、只读工具、预算控制和失败恢复。
+- 建立可回溯的科研实体与跨论文关系图谱。
+- 使用 SQLite、Chroma 和文件系统构建可在个人电脑运行的轻量科研系统。
+- 保证结果、来源、持久化状态和功能边界能够被评审复核。
+
+## 4. 版本演进
+
+| 版本 | 主要能力 | 代表提交 |
+|---|---|---|
+| 工程基础 | PDF 上传、SHA-256 去重、文本提取、关键词检索 | `eb1147c` |
+| 检索与问答原型 | 页码证据检索、DeepSeek 接入、RAG 问答 | `2ccea2a`、`f9d73ec` |
+| v0.1.0 | 论文管理、解析、BM25 + BGE-M3 混合检索、基础问答 | `40a0be4` |
+| 智能上下文阶段 | 多轮上下文、意图识别、证据相关性过滤 | `18eaa75` |
+| v0.2.0 | 接口整理、运行文档、稳定性和错误处理 | `d93014f` |
+| v0.2.x | 批量导入、OCR、页级检查点、版本关系、索引一致性修复 | `7db831d` |
+| v0.3.0 | 文献发现、引用图谱预览、多文献综述、写作辅助、结构化阅读与翻译、CSV 分析 | `c87b602` |
+| v0.4.0 | 自主科研 Agent、计划编辑、租约恢复、Generation fencing、运行时证据校验 | `98e691b`、`8319cd1` |
+| v0.5.0 | 科研实体与关系图谱、PageRank、方法比较、关系路径、研究空白、Agent 图谱工具 | `1bb14e8` |
+
+## 5. 完整功能模块
+
+| 模块 | 能力 | 当前状态 |
+|---|---|---|
+| 论文库 | PDF 上传、去重、列表、详情、删除、批量导入、版本关系 | 已实现并长期使用 |
+| PDF 解析 | 按页文本、章节、表格、公式文本、图片元数据、References | 已实现；复杂 OCR 仍需环境验收 |
+| 检索 | BM25、BGE-M3、RRF 混合检索、单篇/全库范围 | 已实现并有自动化测试 |
+| 论文问答 | 证据模式与通用知识模式、上下文追问、来源标签 | 已实现；LLM 依赖外部 API |
+| 结构化阅读 | 页面、元素、引用定位、中英双向翻译 | 已实现；翻译结果不持久化 |
+| 多文献综述 | 2～5 篇论文、四维比较、Future Work、页码/Chunk 引用 | 已实现 |
+| References | 本地元数据与 Chunk 校验，不补写未知字段 | 已实现基础能力 |
+| CSV 分析 | 字段类型、统计、缺失值、图表数据 | 已实现轻量闭环 |
+| 文献发现 | arXiv 搜索、收藏、PDF 入库、关键词追踪 | 已实现手动闭环 |
+| 每日推荐 | 研究兴趣、每日 arXiv 批次、已读与导入状态持久化 | 已实现 MVP |
+| 自主 Agent | 计划草稿/编辑/确认、DAG、工具白名单、预算、恢复、报告 | 已实现 v0.4 闭环 |
+| 科研知识图谱 | 8 类实体、10 类关系、证据边、PageRank、路径与空白 | 已实现 v0.5 MVP |
+| 引用图谱 | 本地 Reference 匹配、引用边、PageRank | 已实现；真实库 CitationEdge 当前为 0 |
+| 版本比较 | 论文版本登记、差异、保留版本 | 后端与库内操作已实现，独立页面未完成 |
+
+## 6. 系统总体架构
+
+```mermaid
+flowchart TB
+  UI[Vue 3 科研工作台] --> API[FastAPI API]
+  API --> PAPER[论文与导入服务]
+  API --> RAG[检索与问答服务]
+  API --> REVIEW[多文献综述服务]
+  API --> DISCOVERY[文献发现与每日推荐]
+  API --> AGENT[Research Agent]
+  API --> KG[科研知识图谱]
+
+  PAPER --> PDF[PDF/OCR 解析]
+  PDF --> SQL[(SQLite)]
+  PAPER --> FILES[PDF 文件存储]
+  PAPER --> CHROMA[(Chroma 向量索引)]
+  RAG --> BM25[BM25]
+  RAG --> BGE[BGE-M3 本地向量模型]
+  RAG --> LLM[OpenAI-compatible 外部大模型 API]
+  REVIEW --> LLM
+  AGENT --> LLM
+  AGENT --> RAG
+  AGENT --> REVIEW
+  AGENT --> KG
+  KG --> SQL
+  KG --> CHUNKS[页面与 Chunk 证据]
+  CHUNKS --> SQL
+```
+
+总体架构图源文件见 [项目总体架构图.mmd](submission/2026_传智杯省赛/项目总体架构图.mmd)。
+
+## 7. 技术栈
+
+### 前端
+
+- Vue 3
+- TypeScript
+- Vite 6
+- Vue Router
+- Element Plus
+- ECharts
+- Axios
+- marked
+
+### 后端
+
+- Python 3.11 / 3.12
+- FastAPI
+- Uvicorn
+- Pydantic 2
+- SQLAlchemy 2
+- SQLite
+- PyMuPDF
+- rank-bm25
+- jieba
+- sentence-transformers / BGE-M3
+- ChromaDB
+- OpenAI Python SDK，通过 OpenAI-compatible 接口访问外部 LLM
+- pytest
+
+### 运行环境
+
+- Windows 10/11
+- Tesseract OCR 可选，用于扫描页
+- Node.js 20+ 用于构建，Node.js 24+ 用于直接执行 TypeScript 前端测试
+
+## 8. 数据库与向量检索架构
+
+### SQLite
+
+SQLite 保存论文元数据、页面、结构化元素、Chunk、导入任务、引用关系、Agent Run/Node/ToolCall/Evidence、知识图谱节点/边和推荐记录。
+
+主要表族：
+
+- `papers`、`paper_pages`、`paper_elements`、`paper_chunks`
+- `paper_import_jobs`、`paper_import_items`
+- `citation_references`、`citation_edges`
+- `research_agent_runs`、`research_agent_nodes`、`research_agent_tool_calls`、`research_agent_evidence`
+- `knowledge_nodes`、`knowledge_edges`、`knowledge_extraction_runs`
+- `external_papers`、`daily_recommendation_batches`、`daily_recommendation_items`
+
+### Chroma
+
+每个可索引 Chunk 使用稳定 ID 写入 Chroma，metadata 包含论文 ID、页码、内容哈希、关键元数据指纹和索引 schema 版本。索引审计区分缺失、过期、历史旧索引、无法验证和孤立向量。
+
+### 混合检索
+
+检索链路为：
+
+`查询 -> BM25 关键词检索 + BGE-M3 向量检索 -> RRF 融合 -> 论文范围与证据过滤 -> LLM 回答`
+
+当向量检索失败时，系统可以保留 BM25 单路结果，不将失败伪装为成功。
+
+## 9. 大模型接入方式
+
+生成式大模型通过 OpenAI-compatible API 接入，默认配置为 DeepSeek：
+
+- `LLM_API_KEY`
+- `LLM_BASE_URL=https://api.deepseek.com/v1`
+- `LLM_MODEL_NAME=deepseek-chat`
+
+说明：
+
+- 生成式大模型运行在外部 API，不是本地 GPU 大模型。
+- BGE-M3 是本地向量模型，只负责文本嵌入，不属于生成式 LLM。
+- 未配置 `LLM_API_KEY` 时，需要模型的问答、综述、翻译和报告功能不可用或使用明确降级路径。
+
+## 10. Agent 架构
+
+Research Agent 采用“计划草稿 -> 用户确认 -> 持久化节点执行 -> 证据校验 -> 报告”的生命周期。
+
+核心机制：
+
+- 结构化 Planner 和 DAG 校验。
+- 计划版本、节点依赖、完成条件与输入输出定义。
+- 只读工具白名单和 Pydantic 参数/输出校验。
+- 工具调用、节点状态、证据和 Artifact 持久化。
+- SQLite 租约、心跳、过期接管和 Global concurrency limit。
+- Generation fencing 防止旧 Worker 覆盖新执行状态。
+- LLM、工具、arXiv 调用和总运行时间预算。
+- 已完成节点输出复用，中断任务可恢复。
+- 本地全文证据、外部摘要证据和元数据严格区分。
+- 本地检索保留 BM25、BGE-M3 与 RRF 的宽召回结果，再对候选 Chunk 做内容级语义判断；判断结果分为直接相关、部分相关、不确定和无关，不设置未经校准的相似度硬阈值。
+- 语义判断由现有 DeepSeek API 批量完成；API、预算或结构失败时保留 `uncertain`，不会丢弃候选或终止任务。候选原文、页码和 Chunk 定位仍由 SQLite 运行时校验。
+- 只有至少两篇直接相关论文才执行多论文比较；单篇直接相关时自动切换到单篇证据分析。综述引用校验失败后自动降级为单篇分析，不中断其余独立研究路径。
+- 单篇分析严格校验 `C#` 本地引用；模型不可用、返回不完整或引用无效时，退化为未改写的原文 Chunk 摘录。
+- 最终报告显式标注“论文证据 / Agent 归纳 / 范围说明”以及“已验证 / 部分证据 / 缺失证据”。证据不足或全部检索结果无关时仍生成不含虚构引用的降级报告。
+- v0.5 新增知识图谱查询、方法比较、关系路径和研究空白工具。
+
+## 11. 科研知识图谱架构
+
+v0.5.0 在现有 SQLite 中建立异构知识图谱，不引入 Neo4j。
+
+实体：
+
+- Paper
+- Author
+- Topic
+- Method
+- Dataset
+- Model
+- Finding
+- Institution
+
+关系：
+
+- CITES
+- AUTHORED_BY
+- STUDIES
+- USES_METHOD
+- USES_DATASET
+- USES_MODEL
+- SUPPORTS
+- CONTRADICTS
+- EXTENDS
+- AFFILIATED_WITH
+
+每条关系必须带：
+
+- `paper_id`
+- `page_number`
+- `chunk_id`
+- `evidence_text`
+- `confidence`
+- `extraction_method`
+
+当前抽取采用可重复的词表、上下文、引用标记和句子线索规则。核心论文分析使用直接论文关系与共享科研实体投影的加权 PageRank。
+
+真实主库验收结果：
+
+- 论文：10 篇
+- 页面：138 页
+- Chunk：924 个
+- 知识节点：66 个
+- 证据关系：206 条
+- 缺失溯源关系：0
+- 核心论文：3 篇
+- CitationEdge：0
+
+由于当前真实库 CitationEdge 为 0，图谱主要依靠共享主题、方法、模型、作者和机构建立关联，不能宣称已形成完整引用网络。
+
+## 12. 项目目录结构
 
 ```text
 NetResearchAI/
-├── backend/                 FastAPI 服务
+├── backend/
 │   ├── app/
-│   │   ├── api/             健康检查与论文接口
-│   │   ├── core/            统一错误与响应
-│   │   ├── models/          SQLAlchemy 模型
-│   │   ├── schemas/         Pydantic 结构
-│   │   └── services/        PDF、检索、问答业务
-│   ├── data/                数据库、上传文件、模型与向量索引（运行时使用）
-│   ├── tests/               pytest 自动化测试
+│   │   ├── api/                  REST API
+│   │   ├── core/                 统一响应与异常
+│   │   ├── models/               SQLAlchemy 模型
+│   │   ├── schemas/              Pydantic Schema
+│   │   └── services/             检索、解析、综述、Agent、知识图谱服务
+│   ├── data/                     运行时数据库、上传、模型与 Chroma
+│   ├── scripts/                  维护与验收脚本
+│   ├── tests/                    后端测试
 │   └── requirements.txt
-├── frontend/                Vue 工作台
+├── frontend/
+│   ├── src/
+│   │   ├── api/                  前端 API 客户端
+│   │   ├── layouts/              应用布局
+│   │   ├── router/               路由
+│   │   ├── types/                TypeScript 类型
+│   │   ├── utils/                图谱与任务工具
+│   │   └── views/                科研工作台页面
+│   ├── tests/                    前端与浏览器验收脚本
+│   └── package.json
+├── maintenance/                  报告与受控验收材料
+├── submission/                   省赛提交材料
+├── README.md
+├── .env.example
 ├── start-backend.bat
 ├── start-frontend.bat
 └── start.bat
 ```
 
-## 当前正式版本已接入的真实能力
+## 13. 环境变量
 
-- 后端健康检查 `GET /api/health`
-- 论文 PDF 上传、文件校验（扩展名、PDF 文件头、大小、空文件、加密文档）
-- PyMuPDF 按页提取文本，并保存章节、参考文献、图像元数据、表格行列和可识别的公式文本；表格作为独立检索块保留页码，公式使用启发式标记且不补造内容。扫描页继续复用 Tesseract OCR 并记录页面状态（上传和解析仍将整个 PDF 内容读入内存）
-- PDF 页级持久化检查点：页面状态区分 pending、processing、completed 和 failed；失败后只重试未完成或失败页面，已完成页面跳过文本提取、OCR 和元素提取，避免重复插入页面元素与检索块
-- 论文详情结构化阅读：按章节、段落、表格、公式、图像、图注和参考文献展示已解析元素及布局信息；支持单页或单元素中英文双向翻译。翻译结果仅用于辅助阅读，不写入论文数据库或 Chroma，也不参与 RAG 证据检索
-- 本地引用图谱：从现有 `reference` 元素提取结构化参考文献，按 DOI、arXiv ID、规范化标题及辅助字段匹配本地论文；仅可靠匹配生成引用边，并保留未匹配和歧义记录。图谱使用 PageRank、入度和本地网络位置识别当前语料中的核心论文
-- 多文献证据综述：选择 2～5 篇本地论文后逐篇执行 BM25/BGE-M3/RRF 检索，保留页码、Chunk 和原文证据生成综合综述；无效证据编号会被拒绝，Future Work 区分作者明确提出与基于局限的推断
-- 文献发现：调用 arXiv 官方 API 搜索题录与摘要，支持收藏、PDF 入库任务、关键词手动追踪和本地/外部来源分离的推荐。收藏入库复用现有导入 Worker 与 SHA 去重
-- 学术写作基础能力：基于真实本地 Chunk 生成带证据状态的大纲，生成不补写未知字段的可核验 References，并支持大纲中英翻译
-- 数据分析：上传 CSV 后执行字段类型、缺失值、描述统计和确定性聚合，生成带数据来源标识与 SHA-256 的图表数据
-- 自主科研 Agent：支持计划预览、编辑、版本固定与确认执行；节点间结构化输入输出绑定；只读工具注册、参数 Schema 校验和标准化结果；Run 租约、心跳、Generation fencing、重启恢复、节点幂等、取消、超时和预算限制；失败策略及有界动态重规划；关键结论保留真实论文 ID、页码、Chunk 和证据来源
-- 科研知识图谱：从现有 SQLite 论文、作者元数据、页面 Chunk 和可靠引用边构建异构实体关系；每条非 Paper 节点关系保留论文、页码、Chunk、证据文本、置信度和抽取方式；支持交互查询、核心论文、方法比较、最短关系路径和研究空白探索
-- 论文列表、详情（含页码文本）、删除
-- 多 PDF 批量导入持久化任务，显示每个文件的解析/索引状态、进度与失败原因；服务重启后在 Worker 租约过期时重新排队未完成项，失败项可重试；Worker generation fencing 拒绝旧 Worker 在任务被接管后继续提交页面或任务状态
-- 使用 DOI、规范化标题等元数据及 BGE-M3 生成相似论文候选及匹配依据；只作人工核对，不自动合并或删除
-- 用户可显式登记论文版本关系、查看文本差异、标记保留版本及删除指定版本
-- BM25 关键词检索、BGE-M3 向量检索及 RRF 混合检索；支持单篇论文范围检索和全库检索
-- `POST /api/papers/agent/chat` 论文问答：接收最近最多 12 条对话历史，进行基础意图识别和上下文理解；论文证据模式会检索并过滤相关证据，通用知识模式不会检索论文证据
-- 前端中文科研工作台，统一 API 请求与错误处理
-- 论文删除先提交 SQLite 记录，再清理上传 PDF 与向量；非事务性存储之间不承诺原子提交。失败的外部清理会写入上传目录下的待处理日志，并在服务启动时重试
-- 智能问答支持粘贴导入 ChatGPT 对话，并将聊天记录保存在当前浏览器本地
-- 前后端开发期通过 Vite `/api` 代理通信
-- 批量任务使用 SQLite 条件更新领取，并通过租约心跳、过期接管和 generation fencing 防止过期 Worker 更新任务结果；索引通过稳定 chunk ID 幂等写入，Chroma metadata 保存内容哈希、关键元数据指纹和 schema 版本，未变化的块可跳过重复向量化
+完整说明见 `submission/2026_传智杯省赛/环境配置与部署说明.md`。
 
-## v0.4.0 自主科研 Agent
+核心变量：
 
-研究任务采用“计划草稿 → 用户预览与编辑 → 确认 → 执行”的生命周期。确认前只生成并校验计划，不启动执行线程；确认后固定计划版本并交给现有 Executor。
+| 变量 | 默认值/说明 |
+|---|---|
+| `APP_NAME` | `NetResearch AI` |
+| `APP_ENV` | `development` |
+| `API_HOST` | `0.0.0.0` |
+| `API_PORT` | `8000` |
+| `DATABASE_URL` | 默认 `backend/data/netresearch.db` |
+| `UPLOAD_DIR` | 默认 `backend/data/uploads` |
+| `CHROMA_DIR` | 默认 `backend/data/chroma_db` |
+| `MAX_UPLOAD_MB` | `50` |
+| `MAX_BATCH_FILES` | `20` |
+| `MAX_BATCH_UPLOAD_MB` | `200` |
+| `OCR_ENABLED` | `true` |
+| `OCR_LANGUAGE` | `eng+chi_sim` |
+| `OCR_DPI` | `200` |
+| `OCR_MIN_TEXT_CHARS` | `30` |
+| `SEMANTIC_DUPLICATE_THRESHOLD` | `0.90` |
+| `CORS_ORIGINS` | 本地前端地址列表 |
+| `AGENT_MAX_CONCURRENT_RUNS` | `2` |
+| `AGENT_LEASE_SECONDS` | `30` |
+| `AGENT_HEARTBEAT_SECONDS` | `10` |
+| `AGENT_POLL_SECONDS` | `1.0` |
+| `LLM_API_KEY` | 必填时由参赛者本地配置，禁止提交 |
+| `LLM_BASE_URL` | `https://api.deepseek.com/v1` |
+| `LLM_MODEL_NAME` | `deepseek-chat` |
 
-Agent 支持：
+## 14. 安装与启动
 
-- 计划来源、节点依赖、完成条件、输入输出定义和执行预算审计。
-- 受控节点数据绑定，仅允许引用已声明依赖节点中的结构化字段。
-- 只读工具白名单、参数与输出 Pydantic Schema 校验。
-- 节点输入、输出、错误、策略决策、重规划、恢复和最终报告 Artifact。
-- `completed_with_warnings`、`partial`、`failed` 和 `cancelled` 等可区分配终态。
-- 真实本地论文 ID、页码、Chunk、来源和证据哈希回溯。
-
-可靠执行：
-
-- Run 通过数据库原子领取租约，同一 Run 同时只允许一个有效 Worker。
-- Worker 定期续约 Heartbeat；租约过期后允许其他 Worker 接管。
-- 每次接管增加 Generation，旧 Generation 的 Node、ToolCall 和 Artifact 提交会被 fencing 拒绝。
-- 服务启动时恢复 `pending` 和租约过期的 `running/cancelling` Run；不自动启动 `draft`、完成、失败或取消任务。
-- 已成功节点的有效输出会被复用；中断 ToolCall 保留历史审计并使用只读安全重试。
-- 支持协作取消、工具超时、Run 时间预算、工具/LLM/arXiv 预算和全局并发限制。
-
-LLM 与时间预算：
-
-- `max_llm_calls` 默认 4，硬上限 4；Planner、JSON 修复、多论文比较和最终报告均按真实调用记账。
-- 最终报告至少保留 1 次 LLM 调用预算。
-- `max_execution_seconds` 默认 180 秒，允许范围 10～600 秒。
-- 最终报告请求超时受 Run 截止时间约束。同步工具无法被强制终止时，会依靠协作取消和 Generation fencing 阻止旧任务提交结果。
-
-Agent Worker 配置：
-
-| 环境变量 | 默认值 | 作用 |
-| --- | ---: | --- |
-| `AGENT_MAX_CONCURRENT_RUNS` | 2 | 同时持有有效租约的 Run 上限，范围 1～16 |
-| `AGENT_LEASE_SECONDS` | 30 | Run 租约有效时间，范围 10～300 秒 |
-| `AGENT_HEARTBEAT_SECONDS` | 10 | Worker 心跳续租间隔，范围 2～60 秒 |
-| `AGENT_POLL_SECONDS` | 1.0 | Dispatcher 扫描待执行和可恢复 Run 的间隔，范围 0.2～10 秒 |
-
-Heartbeat 必须明显短于租约有效期。多实例部署时，各实例必须共享同一个 SQLite 数据库路径和兼容的 Agent Schema。
-
-Agent Run 响应包含 `llm_diagnostics`，用于区分模型空响应、JSON 解析、Schema 校验、输出截断和外部服务异常；最终报告响应包含 `generation_mode`，明确标记 `llm` 或基于真实证据的 `fallback`。
-
-## v0.5.0 科研知识图谱
-
-知识图谱存储在现有 SQLite 中，不依赖 Neo4j。节点类型包括 Paper、Author、Topic、Method、Dataset、Model、Finding 和 Institution；关系包括 CITES、AUTHORED_BY、STUDIES、USES_METHOD、USES_DATASET、USES_MODEL、SUPPORTS、CONTRADICTS、EXTENDS，以及用于表达作者/论文与机构归属的 AFFILIATED_WITH。
-
-当前抽取是可重复、可审计的规则版本：
-
-- 作者来自现有论文元数据，并要求能找到包含作者信息的真实 Chunk。
-- 主题、方法、数据集、模型和机构使用词表与上下文规则匹配。
-- Finding 只从带结果表述线索的完整句子中抽取。
-- CITES 复用现有可靠引用边，并回查同页 Chunk。
-- SUPPORTS、CONTRADICTS 和 EXTENDS 需要同一句中的引用标记与语义线索，无法满足时不生成关系。
-- 关系写入前要求非空论文 ID、页码、Chunk ID 和 evidence_text；无证据候选不会进入图谱。
-
-分析能力包括直接论文关系与共享科研实体投影的加权 PageRank、核心论文识别、2～5 篇论文的方法比较、无向最短关系路径和多类研究空白提示。它们描述当前本地语料，不代表完整学术领域事实。
-
-## 尚未实现
-
-- 完整学术写作工作流：正文编辑、引用插入、修订历史以及 DOCX/PDF 导出尚未实现
-- 服务端持久化会话状态或完整长期记忆
-- LangGraph Agent 工作流编排
-- 知识图谱时间演化、跨外部论文实体扩展、LLM 实体消歧和领域级完整关系覆盖
-- v1.0.0 完整科研 Copilot 与正式发布
-- 独立版本比较工作台：论文库已有版本关系、差异查看和保留管理，但独立比较页面尚未实现；不将 v0.3.0 描述为已包含该页面
-- 当前解析仍将整个 PDF 内容读入内存，尚不具备端到端有界内存保证
-- 同一论文索引、删除和重建在多应用进程之间的互斥；单篇论文操作仍依赖进程内协调器，多进程部署暂不应启用
-- OCR 的真实 Windows 环境部署与高质量扫描件验收（自动化测试使用模拟，不保证表格、公式或复杂版面 OCR）
-- 当前本地真实论文和参考文献解析覆盖尚未达到省赛要求的 20 篇真实独立论文；引用图谱不会使用模拟节点或测试数据补足
-- 引用匹配和 PageRank 只描述当前本地语料，不代表整个学术领域的权威基础论文排名
-- 引用图谱复用已持久化的 `PaperElement(reference)`；旧论文如果没有元素级解析结果，需要先通过受控重新解析流程补齐，系统不会在浏览图谱时自动重读 PDF
-
-## 环境要求
-
-- Windows 10/11
-- Python 3.11 或 3.12
-- Node.js 20+（项目构建）
-- Node.js 24+（当前直接执行 TypeScript 前端测试；不提高项目构建的最低 Node.js 版本）
-
-## 启动方式
-
-1. 复制环境变量模板（可选）：
+### 快速启动
 
 ```bat
-copy .env.example .env
+start.bat
 ```
 
-2. 启动后端（会自动创建 `.venv` 并安装依赖）：
+### 分别启动
 
 ```bat
 start-backend.bat
-```
-
-后端默认地址：http://127.0.0.1:8000  
-接口文档：http://127.0.0.1:8000/docs
-
-3. 另开一个终端启动前端：
-
-```bat
 start-frontend.bat
 ```
 
-前端地址：http://127.0.0.1:5173
+后端：
 
-也可双击 `start.bat` 同时打开两个窗口。
-
-### OCR 配置（可选）
-
-OCR 仅对缺少可提取文本的图像页尝试执行，不会无条件处理普通文本页。Windows 环境需单独安装 Tesseract OCR，并在 PATH 中提供 `tesseract.exe` 和 `eng`、`chi_sim` 语言数据；Python 依赖仍使用 PyMuPDF，不会自动下载 OCR 模型或语言数据。设置 `OCR_ENABLED=false` 可关闭 OCR。默认语言为 `eng+chi_sim`，可用 `OCR_LANGUAGE`、`OCR_DPI` 和 `OCR_MIN_TEXT_CHARS` 调整。若 Tesseract 或语言数据不可用，页面会保留明确状态和错误，不会伪造识别文本。
-
-批量任务由应用内后台工作线程处理；SQLite 通过原子状态更新领取任务，Worker 每 20 秒续租、租约 90 秒到期后允许接管，过期 Worker 的任务状态提交会被拒绝。单篇成功后立即清理暂存 PDF，失败文件为支持重试最多保留 30 天，超期后清理暂存文件并保留失败记录。无效格式和超限文件各自记录为失败项，不阻断同批有效文件。索引审计分批检查 SQLite 文本块与 ChromaDB 向量的 ID、内容哈希、关键元数据和索引 schema 版本，区分缺失、过期、历史旧索引、无法验证及孤立向量；创建重建任务时只排队受影响论文，并在修复后重新验证。只清除 SQLite 中确认不存在的孤立向量。SQLite 和 ChromaDB 之间不提供分布式事务。同一论文的索引与删除仍通过进程内协调器互斥，因此当前仅安全支持单个应用进程，不应启用多进程部署。BGE-M3 相似候选需要本地模型及 ChromaDB 可用；候选阈值通过 `SEMANTIC_DUPLICATE_THRESHOLD` 设置。
-
-## 运行测试
-
-### 后端测试
-
-```bat
-cd backend
-.venv\Scripts\python -m pytest -q
+```text
+http://127.0.0.1:8000
+http://127.0.0.1:8000/docs
 ```
 
-如果尚未创建虚拟环境，先运行 `start-backend.bat` 或：
+前端：
+
+```text
+http://127.0.0.1:5173
+```
+
+### 手动安装
 
 ```bat
 cd backend
 python -m venv .venv
-.venv\Scripts\pip install -r requirements.txt
-.venv\Scripts\python -m pytest -q
+.venv\Scripts\activate
+pip install -r requirements.txt
+python -m uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
 ```
-
-### 前端测试
-
-当前前端测试覆盖任务轮询、引用图谱与科研知识图谱转换、文献发现、比较结论和翻译阅读工具，需要 Node.js 24+ 的 TypeScript type stripping 支持。项目生产构建仍只要求 Node.js 20+。
 
 ```bat
 cd frontend
-npm test
+npm install
+npm run dev
 ```
 
-前端生产构建：
+## 15. 核心功能使用说明
 
-```bat
-cd frontend
-npm run build
+### 论文导入
+
+1. 打开“论文库”。
+2. 上传单个 PDF 或选择多个 PDF 创建批量任务。
+3. 查看解析、Chunk、索引和失败状态。
+4. 解析完成后使用智能检索或知识问答。
+
+### 证据问答
+
+1. 打开“智能问答”。
+2. 选择证据模式或通用知识模式。
+3. 对论文内容提问。
+4. 展开来源，核验论文、页码和 Chunk。
+
+### 多文献综述
+
+1. 打开“多文献综述”。
+2. 选择 2～5 篇论文并填写研究问题。
+3. 生成综述后查看证据覆盖、四维比较和 Future Work。
+4. 点击引用跳转到论文对应页面。
+
+### 每日推荐
+
+1. 打开“每日论文推荐”。
+2. 设置研究兴趣并保存。
+3. 手动刷新当天 arXiv 推荐。
+4. 查看推荐理由、已读、收藏和导入状态。
+
+### Agent
+
+1. 打开“自主科研 Agent”。
+2. 输入研究目标并生成计划。
+3. 检查节点、依赖、预算和工具。
+4. 确认执行并查看节点轨迹、工具输入输出、证据和最终报告。
+
+### 知识图谱
+
+1. 打开“科研知识图谱”。
+2. 点击“重建知识图谱”。
+3. 按实体或关系筛选。
+4. 点击节点查看逐边证据。
+5. 查看核心论文、方法比较、关系路径和研究空白。
+
+## 16. 数据持久化机制
+
+- SQLite 是论文元数据、任务、引用、Agent 和知识图谱的主数据库。
+- PDF 文件保存在配置的 `UPLOAD_DIR`。
+- Chroma 保存在配置的 `CHROMA_DIR`。
+- PDF、SQLite 与 Chroma 不承诺跨存储原子事务。
+- 删除论文时先提交 SQLite 记录，再清理文件与向量；失败会保留可重试清理状态。
+- Agent 使用租约、心跳和 Generation fencing 防止过期 Worker 写入。
+- 索引通过内容哈希和稳定 Chunk ID 检测缺失、过期和孤立向量。
+- 每日推荐和综述记录保存在 SQLite，刷新页面后可以恢复。
+
+## 17. 测试与验收结果
+
+### 自动化测试
+
+- 后端最新合并回归记录：`130 passed`
+- 前端工具测试记录：`23 passed`
+- 前端类型检查与生产构建：通过，约 `2291 modules transformed`
+- 知识图谱定向测试：`4 passed`
+
+上述数字为已经执行并保存的验收记录，不等同于对所有外部依赖和全部历史测试的无限期保证。
+
+### 真实主数据库验收
+
+| 项目 | 结果 |
+|---|---:|
+| 论文 | 10 |
+| 页面 | 138 |
+| Chunk | 924 |
+| 知识节点 | 66 |
+| 知识关系 | 206 |
+| 缺失证据关系 | 0 |
+| 核心论文 | 3 |
+| CitationEdge | 0 |
+
+### 浏览器验收
+
+- `/knowledge-graph` 成功加载 66 节点、206 关系。
+- 实体筛选、节点详情、逐边证据、核心论文、方法比较、关系路径和研究空白均实际点击验证。
+- 浏览器运行时错误为 0。
+
+### 索引验收
+
+- Demo Chroma 修复达到 474 Chunk / 474 Vector。
+- Missing、Stale、Legacy、Orphan 均为 0。
+- 正式数据库与 Chroma 文件在 v0.5 主库验收前后哈希不变。
+
+## 18. API 概览
+
+- `/api/health`
+- `/api/papers/*`：论文、批量导入、检索、问答、版本、翻译
+- `/api/citations/*`：引用图谱与重建
+- `/api/reviews/*`：多文献综述会话
+- `/api/discovery/*`：arXiv 搜索、收藏、追踪和每日推荐
+- `/api/writing/*`：大纲、References、学术翻译
+- `/api/datasets/analyze`：CSV 分析
+- `/api/research-agent/*`：计划、Run、取消、恢复和报告
+- `/api/knowledge-graph/*`：图谱、重建、节点、核心论文、方法比较、路径和空白
+
+## 19. 当前功能边界
+
+- 不宣称支持“整个互联网全部论文”的穷尽搜索。
+- 外部 arXiv 摘要不作为本地全文或页码证据。
+- 当前真实库 CitationEdge 为 0，图谱主要通过共享科研实体形成关联。
+- 生成式大模型依赖外部 OpenAI-compatible API，不是本地 GPU LLM。
+- 知识图谱使用规则抽取，尚未完成 LLM 实体消歧、时间演化和领域级完整关系覆盖。
+- 完整学术写作编辑器、正文引用插入、修订历史和 DOCX/PDF 导出尚未实现。
+- 服务端长期会话记忆、正式用户认证、多租户和完整云部署尚未实现。
+- PDF 解析仍会将整篇 PDF 读入内存，尚无端到端有界内存保证。
+- 单篇论文索引与删除仍依赖进程内协调，不建议当前版本启用多进程部署。
+- Tesseract OCR 需要本机安装语言数据，复杂扫描件质量需要真实环境验收。
+- 独立论文版本比较页面仍为 ComingSoon。
+
+## 20. 后续规划
+
+1. 增加正式数据库迁移、备份恢复和部署编排。
+2. 完善引用解析和更大规模真实论文语料。
+3. 增加知识图谱实体消歧、时间演化和外部学术实体。
+4. 增加完整写作编辑器、引用插入和文档导出。
+5. 增加认证、权限、多用户隔离和审计日志。
+6. 建立持续集成、覆盖率、浏览器 E2E 和真实外部依赖 smoke test。
+
+## 21. 安全与数据说明
+
+- 不提交真实 `.env`、API Key、SQLite、Chroma、个人 PDF 文献或备份。
+- `.env.example` 只提供变量名称和默认值。
+- 外部大模型的请求由后端发出，前端不保存 API Key。
+- 研究结果中的来源、页码和 Chunk 可由用户回到论文原文核验。
+- 对预印本、摘要、全文、元数据和推断结论应保持来源区分。
+
+## 22. 相关材料
+
+省赛正式材料位于：
+
+```text
+submission/2026_传智杯省赛/
 ```
 
-## API 约定
-
-成功：
-
-```json
-{ "success": true, "data": {}, "error": null }
-```
-
-失败：
-
-```json
-{
-  "success": false,
-  "data": null,
-  "error": {
-    "code": "NOT_FOUND",
-    "message": "论文不存在",
-    "details": null
-  }
-}
-```
-
-失败响应的 HTTP 状态码与 `error.code` 共同表示错误类型。例如，论文不存在返回 HTTP 404 / `NOT_FOUND`；空文件、无效或损坏的 PDF、超限文件返回 HTTP 400；缺少必需请求参数返回 HTTP 422；重复上传返回 HTTP 409。论文删除后若 PDF 或向量清理未完成，会返回 HTTP 503 / `PAPER_CLEANUP_PENDING`，并保留待处理清理记录。
-
-主要接口（论文接口均位于 `/api/papers` 下）：
-
-- `GET /api/health`
-- `GET /api/papers`
-- `POST /api/papers/upload`：上传 PDF，成功返回 HTTP 201
-- `POST /api/papers/import-jobs`：以 `files` 多文件表单创建持久化批量任务
-- `GET /api/papers/import-jobs`、`GET /api/papers/import-jobs/{job_id}`、`POST /api/papers/import-jobs/{job_id}/retry`、`POST /api/papers/import-jobs/{job_id}/items/{item_id}/retry`
-- `GET /api/papers/index/consistency`、`POST /api/papers/index/rebuild`：内容感知审计索引状态，并仅针对缺失/过期论文创建持久化修复任务
-- `GET /api/papers/{paper_id}/similar`：查询 BGE-M3 相似候选
-- `GET /api/papers/{paper_id}/versions`、`POST /api/papers/{paper_id}/versions`：查看/显式登记版本关系
-- `POST /api/papers/{paper_id}/versions/{retained_paper_id}/retain`、`GET /api/papers/{paper_id}/versions/{other_paper_id}/diff`、`DELETE /api/papers/{paper_id}/versions/{version_id}`
-- `GET /api/citations/graph`、`GET /api/citations/papers/{paper_id}`：查询本地引用图谱、PageRank 和论文引用详情
-- `POST /api/citations/rebuild`、`POST /api/citations/papers/{paper_id}/rebuild`：全量或单篇幂等重建引用记录和可靠本地引用边
-- `GET /api/knowledge-graph`、`GET /api/knowledge-graph/entities/{node_id}`：查询科研实体关系和逐边证据
-- `POST /api/knowledge-graph/rebuild`：从现有论文、Chunk 和引用边重建知识图谱
-- `GET /api/knowledge-graph/analysis/core-papers`、`GET /api/knowledge-graph/analysis/method-comparison`：核心论文与方法比较
-- `GET /api/knowledge-graph/path`、`GET /api/knowledge-graph/research-gaps`：论文关系路径和研究空白探索
-- `POST /api/reviews`：针对 2～5 篇本地论文逐篇检索证据并生成可回溯的多文献综述和 Future Work
-- `GET /api/discovery/search`：arXiv 官方题录与摘要搜索
-- `POST /api/discovery/favorites`、`GET /api/discovery/favorites`、`POST /api/discovery/favorites/{favorite_id}/import`：收藏、状态刷新和复用现有 ImportJob 的 PDF 入库
-- `POST /api/discovery/tracking`、`GET /api/discovery/tracking`、`POST /api/discovery/tracking/{tracking_id}/refresh`：手动关键词追踪与历史新增计数
-- `GET /api/discovery/recommendations`：区分 arXiv 外部与本地 RAG 的推荐结果
-- `POST /api/writing/outline`、`POST /api/writing/references`、`POST /api/writing/translate`：证据大纲、可核验 References 与学术翻译
-- `POST /api/datasets/analyze`：CSV 字段分析、统计摘要和确定性图表数据
-- `/api/research-agent/plans`、`/api/research-agent/runs`：v0.4.0 自主科研 Agent 的计划生成、编辑、确认、执行、取消与报告 API；支持结构化节点数据流、租约恢复和运行时证据校验
-- `GET /api/papers/search?q=...`：混合检索
-- `POST /api/papers/agent/chat?query=...&paper_id=...`：论文问答；可选的 `paper_id` 限定单篇，后端也支持 2～5 篇的 `paper_ids` 查询参数；最近最多 12 条对话历史通过请求体传递；省略论文范围时检索全库；需要配置 `LLM_API_KEY`
-- `GET /api/papers/{paper_id}`：获取论文详情及分页文本
-- `POST /api/papers/{paper_id}/translate`：从数据库读取指定页面或结构元素，执行中英双向学术翻译；结果不持久化
-- `DELETE /api/papers/{paper_id}`：删除论文
-
-## 安全说明
-
-API Key 只允许放在后端环境变量中，禁止写入前端代码。
+包括技术文档、部署说明、评审说明、功能清单、演示脚本、分镜、作品介绍和提交检查清单。

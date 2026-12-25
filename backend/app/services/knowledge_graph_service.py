@@ -793,6 +793,15 @@ def explore_research_gaps(
     topic_papers: dict[int, set[int]] = defaultdict(set)
     for edge in topic_edges:
         topic_papers[edge.target_node_id].add(edge.paper_id)
+    topic_scoped_paper_ids = (
+        {
+            paper_id
+            for paper_ids in topic_papers.values()
+            for paper_id in paper_ids
+        }
+        if normalized_topic
+        else None
+    )
     gaps: list[dict[str, Any]] = []
     for topic_node_id, paper_ids in topic_papers.items():
         if len(paper_ids) > 2:
@@ -845,6 +854,10 @@ def explore_research_gaps(
         edge for edge in edges
         if edge.relation_type == "USES_METHOD"
         and nodes[edge.target_node_id].node_type == "method"
+        and (
+            topic_scoped_paper_ids is None
+            or edge.paper_id in topic_scoped_paper_ids
+        )
     ]
     method_papers: dict[int, set[int]] = defaultdict(set)
     method_evidence: dict[int, list[KnowledgeEdge]] = defaultdict(list)
@@ -892,6 +905,11 @@ def explore_research_gaps(
 
     for edge in edges:
         if edge.relation_type != "CONTRADICTS":
+            continue
+        if (
+            topic_scoped_paper_ids is not None
+            and edge.paper_id not in topic_scoped_paper_ids
+        ):
             continue
         source = nodes.get(edge.source_node_id)
         target = nodes.get(edge.target_node_id)

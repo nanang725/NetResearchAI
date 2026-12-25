@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from app.models.citation import CitationEdge, CitationReference
 from app.models.knowledge_graph import KnowledgeEdge, KnowledgeNode
 from app.models.paper import Paper, PaperChunk, PaperElement, PaperPage
@@ -12,7 +14,11 @@ from app.services.knowledge_graph_service import (
     get_knowledge_graph,
 )
 from app.services.research_agent.planner import fallback_plan
-from app.services.research_agent.tools import TOOL_REGISTRY, ToolContext
+from app.services.research_agent.tools import (
+    TOOL_REGISTRY,
+    ToolContext,
+    ToolExecutionError,
+)
 
 
 def _create_paper(
@@ -305,6 +311,36 @@ def test_knowledge_graph_analysis_is_data_driven(
     )
 
 
+def test_research_gaps_topic_filter_excludes_unrelated_global_gaps(
+    isolated_environment,
+):
+    client = isolated_environment["client"]
+    _seed_graph_corpus(isolated_environment["session_factory"])
+    rebuilt = client.post("/api/knowledge-graph/rebuild", json={})
+    assert rebuilt.status_code == 200, rebuilt.text
+
+    db = isolated_environment["session_factory"]()
+    try:
+        global_gaps = explore_research_gaps(db, topic="", limit=50)
+        assert any(
+            item["gap_type"] in {
+                "method_without_cross_paper_comparison",
+                "unresolved_contradiction",
+            }
+            for item in global_gaps["gaps"]
+        )
+
+        unmatched = explore_research_gaps(
+            db,
+            topic="No Matching Topic",
+            limit=50,
+        )
+        assert unmatched["topic_filter"] == "No Matching Topic"
+        assert unmatched["gaps"] == []
+    finally:
+        db.close()
+
+
 def test_knowledge_graph_service_returns_empty_graph_before_rebuild(
     isolated_environment,
 ):
@@ -342,11 +378,21 @@ def test_agent_knowledge_graph_tools_preserve_local_evidence(
             {
                 "paper_id": ids["source_id"],
                 "query": "",
+                "node_types": ["Method", "Topic", "Paper"],
+                "relation_types": ["studies"],
                 "limit": 100,
             },
             context,
         )
         assert explored["success"] is True
+        node_type_counts = explored["data"]["result"]["stats"][
+            "node_type_counts"
+        ]
+        relation_type_counts = explored["data"]["result"]["stats"][
+            "relation_type_counts"
+        ]
+        assert set(node_type_counts).issubset({"paper", "topic"})
+        assert set(relation_type_counts) == {"STUDIES"}
         assert explored["sources"]
         assert all(
             source["paper_id"]
@@ -386,6 +432,17 @@ def test_agent_knowledge_graph_tools_preserve_local_evidence(
         assert gaps["success"] is True
         assert gaps["result"]["gaps"]
         assert gaps["sources"]
+
+        with pytest.raises(ToolExecutionError) as captured:
+            TOOL_REGISTRY.execute(
+                "explore_knowledge_graph",
+                {
+                    "node_types": ["Limitation"],
+                    "relation_types": ["improves"],
+                },
+                context,
+            )
+        assert captured.value.code == "AGENT_TOOL_INVALID_ARGUMENTS"
     finally:
         db.close()
 
@@ -393,4 +450,7 @@ def test_agent_knowledge_graph_tools_preserve_local_evidence(
         "比较知识图谱中的方法与研究空白",
         AgentBudgetRequest(),
     )
-    assert "inspect_knowledge_graph" in {node.id for node in plan.nodes}
+    node_ids = {node.id for node in plan.nodes}
+    assert len(plan.nodes) == AgentBudgetRequest().max_nodes - 1
+    assert {"compare_local", "draft_outline"}.issubset(node_ids)
+    assert "inspect_knowledge_graph" not in node_ids
