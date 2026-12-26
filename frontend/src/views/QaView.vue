@@ -66,7 +66,7 @@
               "
               class="general-answer-badge"
             >
-              DeepSeek 通用知识回答 · 未经本地论文证据验证
+              DeepSeek 通用回答 · 未经本地论文证据验证
             </span>
             <div
               v-if="msg.role === 'ai'"
@@ -104,20 +104,30 @@
             当前本地文献证据不足，暂时无法提供有充分论文依据的回答。
           </strong>
           <p>
-            你可以选择继续检索，或者使用 DeepSeek 通用知识回答。
+            你可以选择继续检索，或者直接使用 DeepSeek 回答。
           </p>
           <p v-if="fallbackError" class="fallback-error">
             {{ fallbackError }}
           </p>
+          <p v-if="expandedSearchError" class="fallback-error">
+            {{ expandedSearchError }}
+          </p>
         </div>
         <div class="fallback-actions">
           <el-button
+            v-if="lastSearchDepth === 'normal'"
             plain
             :disabled="loading"
-            @click="focusForFollowup"
+            :loading="
+              loading && loadingMode === 'expanded_search'
+            "
+            @click="continueExpandedSearch"
           >
-            调整问题继续检索
+            继续扩大本地检索
           </el-button>
+          <span v-else class="search-scope-exhausted">
+            已完成一次扩大检索
+          </span>
           <el-button
             type="primary"
             :loading="loading && loadingMode === 'general_knowledge'"
@@ -126,9 +136,17 @@
           >
             {{
               fallbackError
-                ? "重试 DeepSeek 通用知识回答"
-                : "使用 DeepSeek 通用知识回答"
+                ? "重试 DeepSeek 回答"
+                : "直接使用 DeepSeek 回答"
             }}
+          </el-button>
+          <el-button
+            text
+            class="fallback-adjust-button"
+            :disabled="loading"
+            @click="focusForFollowup"
+          >
+            调整问题后继续提问
           </el-button>
         </div>
       </div>
@@ -305,7 +323,7 @@
             v-if="currentKnowledgeSource === 'generic_knowledge'"
             class="no-evidence-hint"
           >
-            DeepSeek 通用知识回答 · 未经本地论文证据验证
+            DeepSeek 通用回答 · 未经本地论文证据验证
           </div>
 
           <!-- 只有明确相关时才显示证据 -->
@@ -510,13 +528,17 @@ const requestState = ref<RequestState>('idle')
 const requestError = ref('')
 const loadingElapsedMs = ref(0)
 const lastResponseDurationMs = ref<number | null>(null)
-const loadingMode = ref<'local_evidence' | 'general_knowledge'>(
+const loadingMode = ref<
+  'local_evidence' | 'general_knowledge' | 'expanded_search'
+>(
   'local_evidence',
 )
 const fallbackError = ref('')
+const expandedSearchError = ref('')
 const lastSubmittedQuestion = ref('')
 const lastSubmittedPaperId = ref<number | undefined>(undefined)
 const lastSubmittedHistory = ref<ChatHistoryMessage[]>([])
+const lastSearchDepth = ref<'normal' | 'wide'>('normal')
 let loadingStartedAt = 0
 let loadingTimer: ReturnType<typeof setInterval> | null = null
 
@@ -592,7 +614,9 @@ const selectedScopeLabel = computed(() =>
 
 const loadingTitle = computed(() =>
   loadingMode.value === 'general_knowledge'
-    ? '正在调用 DeepSeek 生成通用知识回答'
+    ? '正在调用 DeepSeek 生成回答'
+    : loadingMode.value === 'expanded_search'
+      ? '正在扩大本地论文检索并重新验证证据'
     : '正在检索本地论文并生成回答',
 )
 
@@ -605,9 +629,12 @@ const requestStateLabel = computed(() => {
 
 const requestStateDetail = computed(() => {
   if (requestState.value === 'loading') {
-    const scope = loadingMode.value === 'general_knowledge'
-      ? 'DeepSeek 通用知识回答'
-      : selectedScopeLabel.value
+    const scope =
+      loadingMode.value === 'general_knowledge'
+        ? 'DeepSeek 通用回答'
+        : loadingMode.value === 'expanded_search'
+          ? '扩大本地检索'
+          : selectedScopeLabel.value
     return `${scope} · ${loadingElapsedText.value}`
   }
   if (requestState.value === 'success') {
@@ -615,7 +642,7 @@ const requestStateDetail = computed(() => {
       ? ''
       : ` · 实测 ${(lastResponseDurationMs.value / 1000).toFixed(1)} s`;
     if (currentKnowledgeSource.value === 'generic_knowledge') {
-      return `DeepSeek 通用知识回答 · 未使用本地论文证据${duration}`
+      return `DeepSeek 通用回答 · 未经本地论文证据验证${duration}`
     }
     return `${currentContexts.value.length} 条证据${duration}`;
   }
@@ -632,6 +659,11 @@ const loadingStage = computed(() => {
     return loadingElapsedMs.value >= 8000
       ? 'DeepSeek 仍在生成回答，请保持页面打开'
       : '正在生成未经本地论文验证的通用知识回答'
+  }
+  if (loadingMode.value === 'expanded_search') {
+    return loadingElapsedMs.value >= 8000
+      ? '扩大检索仍在处理，请保持页面打开'
+      : '正在扩展查询词、扩大召回并重新过滤证据'
   }
   return loadingElapsedMs.value >= 8000
     ? '复杂检索仍在处理，请保持页面打开'
@@ -737,6 +769,8 @@ const clearConversation = async () => {
   lastSubmittedQuestion.value = ''
   lastSubmittedPaperId.value = undefined
   lastSubmittedHistory.value = []
+  lastSearchDepth.value = 'normal'
+  expandedSearchError.value = ''
   loadingMode.value = 'local_evidence'
   try {
     localStorage.removeItem(MESSAGE_STORAGE_KEY)
@@ -806,6 +840,8 @@ const sendMessage = async () => {
   lastSubmittedQuestion.value = q
   lastSubmittedPaperId.value = paperIdToSend
   lastSubmittedHistory.value = history
+  lastSearchDepth.value = 'normal'
+  expandedSearchError.value = ''
   loadingMode.value = 'local_evidence'
   fallbackError.value = ''
 
@@ -919,6 +955,76 @@ const focusForFollowup = () => {
   void scrollToBottom()
 }
 
+const continueExpandedSearch = async () => {
+  const question = lastSubmittedQuestion.value.trim()
+  if (!question || loading.value || lastSearchDepth.value === 'wide') {
+    return
+  }
+
+  loading.value = true
+  loadingMode.value = 'expanded_search'
+  requestState.value = 'loading'
+  requestError.value = ''
+  expandedSearchError.value = ''
+  startLoadingClock()
+  void scrollToBottom()
+
+  try {
+    const res: any = await chatWithAgent(
+      question,
+      lastSubmittedPaperId.value,
+      lastSubmittedHistory.value,
+      'auto',
+      'wide',
+    )
+    const data: ChatResponse =
+      res?.answer
+        ? res
+        : (res?.data || res)
+    const knowledgeSource =
+      data.knowledge_source === 'generic_knowledge'
+        ? 'generic_knowledge'
+        : 'paper_evidence'
+
+    messages.value.push({
+      role: 'ai',
+      content: data.answer || '未获取到回答',
+      knowledge_source: knowledgeSource,
+    })
+    persistMessages(messages.value)
+
+    currentSteps.value = Array.isArray(data.steps)
+      ? data.steps
+      : []
+    currentIsRelevant.value = data.is_relevant === true
+    currentKnowledgeSource.value = knowledgeSource
+    currentContexts.value =
+      currentIsRelevant.value && Array.isArray(data.contexts)
+        ? data.contexts
+        : []
+    activeEvidence.value =
+      currentContexts.value.length > 0
+        ? ['0']
+        : []
+    lastSearchDepth.value = 'wide'
+    requestState.value = 'success'
+  } catch (error) {
+    console.error('扩大本地检索失败', error)
+    const message = error instanceof Error && error.message
+      ? error.message
+      : '扩大本地检索失败，请稍后重试。'
+    expandedSearchError.value = message
+    requestState.value = 'error'
+    requestError.value = message
+    ElMessage.error(message)
+  } finally {
+    stopLoadingClock()
+    lastResponseDurationMs.value = loadingElapsedMs.value
+    loading.value = false
+    void scrollToBottom()
+  }
+}
+
 const requestGeneralKnowledgeAnswer = async () => {
   const question = lastSubmittedQuestion.value.trim()
   if (!question || loading.value) {
@@ -930,6 +1036,7 @@ const requestGeneralKnowledgeAnswer = async () => {
   requestState.value = 'loading'
   requestError.value = ''
   fallbackError.value = ''
+  expandedSearchError.value = ''
   startLoadingClock()
   void scrollToBottom()
 
@@ -961,10 +1068,10 @@ const requestGeneralKnowledgeAnswer = async () => {
     activeEvidence.value = []
     requestState.value = 'success'
   } catch (error) {
-    console.error('DeepSeek 通用知识回答失败', error)
+    console.error('DeepSeek 通用回答失败', error)
     const message = error instanceof Error && error.message
       ? error.message
-      : 'DeepSeek 通用知识回答失败，请稍后重试。'
+      : 'DeepSeek 通用回答失败，请稍后重试。'
     fallbackError.value = message
     requestState.value = 'error'
     requestError.value = message
@@ -1547,6 +1654,17 @@ onUnmounted(() => {
   flex: 0 0 auto;
   align-items: center;
   gap: 8px;
+}
+
+.search-scope-exhausted {
+  padding: 0 4px;
+  color: var(--color-text-tertiary);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.fallback-adjust-button {
+  font-size: 12px;
 }
 
 .qa-container :deep(.el-collapse) {

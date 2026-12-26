@@ -145,6 +145,41 @@ _LOCAL_MATERIAL_SHORTHAND = (
     "比较研究方法",
     "查找证据局限",
 )
+_RETRIEVAL_EXPANSION_RULES = (
+    (
+        ("故障诊断", "故障定位", "诊断"),
+        "network fault diagnosis failure localization troubleshooting "
+        "root cause analysis",
+    ),
+    (
+        ("大语言模型", "llm"),
+        "large language model LLM",
+    ),
+    (
+        ("检索增强", "rag"),
+        "retrieval augmented generation RAG",
+    ),
+    (
+        ("拥塞控制", "tcp"),
+        "TCP congestion control",
+    ),
+    (
+        ("比较", "对比", "更好", "区别", "差异"),
+        "comparison methods evaluation results trade-offs",
+    ),
+    (
+        ("不足", "局限", "问题", "挑战"),
+        "limitations challenges open problems future research",
+    ),
+    (
+        ("总结", "概括", "核心观点", "主要观点", "讲一下", "有什么用"),
+        "overview research problem method approach findings conclusions",
+    ),
+    (
+        ("实验", "指标", "评估", "结果"),
+        "experiment evaluation metric performance results",
+    ),
+)
 _MIN_UNQUOTED_TITLE_MATCH_LENGTH = 8
 _QUOTED_TITLE_PATTERN = re.compile(
     r"[“\"「『《]([^”\"」』》]{2,300})[”\"」』》]"
@@ -181,6 +216,24 @@ def _log_agent_chat_timing(
         stage,
         elapsed_ms,
         details,
+    )
+
+
+def _log_agent_chat_runtime(stage: str, **fields) -> None:
+    safe_fields = []
+    for key, value in fields.items():
+        compact = " ".join(str(value).split())[:1000]
+        rendered = (
+            compact
+            if isinstance(value, (bool, int, float))
+            or value is None
+            else repr(compact)
+        )
+        safe_fields.append(f"{key}={rendered}")
+    logger.info(
+        "[AgentChatRuntime] stage=%s %s",
+        stage,
+        " ".join(safe_fields),
     )
 
 
@@ -522,6 +575,102 @@ def _collect_general_paper_materials(
         if len(materials) >= GENERAL_MATERIAL_MAX_CONTEXTS:
             break
     return materials
+
+
+def _dedupe_chat_contexts(
+    contexts: list[dict],
+    *,
+    limit: int | None = None,
+) -> list[dict]:
+    merged: list[dict] = []
+    seen_chunk_ids: set[int] = set()
+    for item in contexts:
+        raw_chunk_id = item.get("chunk_id")
+        if raw_chunk_id is None or isinstance(raw_chunk_id, bool):
+            continue
+        chunk_id = int(raw_chunk_id)
+        if chunk_id in seen_chunk_ids:
+            continue
+        seen_chunk_ids.add(chunk_id)
+        merged.append(item)
+        if limit is not None and len(merged) >= limit:
+            break
+    return merged
+
+
+def _build_expanded_retrieval_query(
+    retrieval_query: str,
+    *,
+    wide: bool = False,
+) -> str:
+    normalized = " ".join((retrieval_query or "").split()).casefold()
+    additions: list[str] = []
+    for markers, expansion in _RETRIEVAL_EXPANSION_RULES:
+        if any(marker in normalized for marker in markers):
+            additions.append(expansion)
+    if not additions:
+        additions.append(
+            "related research method findings evidence evaluation"
+        )
+    if wide:
+        additions.append(
+            "abstract introduction discussion conclusion findings limitations"
+        )
+    unique_additions = list(dict.fromkeys(additions))
+    return (
+        f"{' '.join((retrieval_query or '').split())} "
+        f"{' '.join(unique_additions)}"
+    ).strip()
+
+
+def _search_expanded_local_contexts(
+    db: Session,
+    *,
+    query: str,
+    paper_id: int | None,
+    paper_ids: list[int] | None,
+    limit: int,
+) -> list[dict]:
+    if paper_id is not None:
+        results = search_chunks_hybrid(
+            db=db,
+            query=query,
+            limit=limit,
+            paper_id=paper_id,
+        )
+        return _filter_single_paper_contexts(results, paper_id)
+    if paper_ids is not None:
+        return _dedupe_chat_contexts(
+            _search_selected_papers(
+                db,
+                query=query,
+                paper_ids=paper_ids,
+                limit=limit,
+            ),
+            limit=limit,
+        )
+    return _dedupe_chat_contexts(
+        search_chunks_hybrid(
+            db=db,
+            query=query,
+            limit=limit,
+            paper_id=None,
+        ),
+        limit=limit,
+    )
+
+
+def _chat_retrieval_insufficient(
+    contexts: list[dict],
+    filtered_contexts: list[dict],
+    *,
+    comparison_requested: bool,
+) -> bool:
+    if not contexts or not filtered_contexts:
+        return True
+    if comparison_requested:
+        return len(_distinct_paper_ids(filtered_contexts)) < 2
+    return False
 
 
 def _stage_upload(
@@ -946,6 +1095,9 @@ def agent_chat(
     answer_mode: Literal["auto", "general_knowledge"] = Query(
         default="auto",
     ),
+    search_depth: Literal["normal", "wide"] = Query(
+        default="normal",
+    ),
     history: list[ChatHistoryMessage] | None = Body(
         default=None,
         max_length=MAX_CHAT_HISTORY_MESSAGES,
@@ -992,6 +1144,15 @@ def agent_chat(
             )
 
     history = history or []
+    _log_agent_chat_runtime(
+        "request",
+        question=query,
+        answer_mode=answer_mode,
+        search_depth=search_depth,
+        paper_id=paper_id,
+        paper_ids=paper_ids or [],
+        history_messages=len(history),
+    )
     intent = classify_intent(query, history)
     identified_paper_from_query: tuple[int, str] | None = None
     if (
@@ -1117,8 +1278,32 @@ def agent_chat(
                     "⚠️ 当前检索范围内没有可用候选论文材料，"
                     "不能虚构本地论文总结。"
                 )
+        _log_agent_chat_runtime(
+            "local_retrieval",
+            executed=wants_local_materials,
+            strategy=(
+                "hybrid_material_candidates_without_strict_filter"
+                if wants_local_materials
+                else "skipped_general_knowledge"
+            ),
+            candidate_materials=len(general_materials),
+            candidate_papers=len(
+                {
+                    item.get("paper_id")
+                    for item in general_materials
+                    if item.get("paper_id") is not None
+                }
+            ),
+            strict_filter_executed=False,
+        )
 
         if wants_local_materials and not general_materials:
+            _log_agent_chat_runtime(
+                "response",
+                final_mode="deepseek_general_material_gap",
+                contexts=0,
+                deepseek_called=False,
+            )
             answer = _with_source_label(
                 (
                     f"当前检索范围内没有找到可用于分析“{query}”的本地论文材料，"
@@ -1141,6 +1326,16 @@ def agent_chat(
                 }
             )
 
+        _log_agent_chat_runtime(
+            "deepseek_call",
+            call=True,
+            purpose=(
+                "local_material_general_analysis"
+                if wants_local_materials
+                else "general_knowledge"
+            ),
+            material_count=len(general_materials),
+        )
         answer = _with_source_label(
             generate_general_knowledge_answer(
                 query=query,
@@ -1152,6 +1347,17 @@ def agent_chat(
             GENERAL_KNOWLEDGE_LABEL,
         )
         steps.append("✅ 通用知识回答生成完成。")
+        _log_agent_chat_runtime(
+            "response",
+            final_mode=(
+                "deepseek_general_with_local_materials"
+                if wants_local_materials
+                else "deepseek_general_knowledge"
+            ),
+            contexts=0,
+            deepseek_called=True,
+            material_count=len(general_materials),
+        )
         return success(
             {
                 "answer": answer,
@@ -1261,7 +1467,27 @@ def agent_chat(
             and paper_ids is None
         )
     )
-    if comparison_subqueries:
+    expanded_retrieval_query = _build_expanded_retrieval_query(
+        retrieval_query,
+        wide=True,
+    )
+    retrieval_strategy = "hybrid"
+    if search_depth == "wide":
+        retrieval_strategy = "hybrid_expanded_wide"
+        retrieval_limit = max(12, retrieval_limit * 2)
+        contexts = _search_expanded_local_contexts(
+            db,
+            query=expanded_retrieval_query,
+            paper_id=paper_id,
+            paper_ids=paper_ids,
+            limit=retrieval_limit,
+        )
+        steps.append(
+            "🧭 已按用户选择执行扩大检索：扩展关键词并提高本地召回数量，"
+            "继续使用现有 BM25 + BGE-M3 + RRF 混合检索。"
+        )
+    elif comparison_subqueries:
+        retrieval_strategy = "hybrid_comparison_dimensions"
         dimensions = "、".join(
             item["dimension"] for item in comparison_subqueries
         )
@@ -1385,6 +1611,7 @@ def agent_chat(
             )
         retrieval_limit = len(contexts)
     elif single_paper_dimension_subqueries:
+        retrieval_strategy = "hybrid_single_dimensions"
         dimensions = "、".join(
             item["dimension"]
             for item in single_paper_dimension_subqueries
@@ -1453,6 +1680,27 @@ def agent_chat(
         for item in contexts
         if item.get("retrieval_method") == "hybrid"
     )
+    candidate_paper_ids = _distinct_paper_ids(contexts)
+    _log_agent_chat_runtime(
+        "local_retrieval",
+        executed=True,
+        strategy=retrieval_strategy,
+        scope=(
+            "single_paper"
+            if paper_id is not None
+            else "selected_papers"
+            if paper_ids is not None
+            else "full_library"
+        ),
+        candidate_papers=len(candidate_paper_ids),
+        candidate_paper_ids=candidate_paper_ids[:20],
+        candidate_chunks=len(contexts),
+    )
+    steps.append(
+        "📚 本地混合检索已实际执行："
+        f"策略 {retrieval_strategy}，召回 {len(candidate_paper_ids)} 篇论文、"
+        f"{len(contexts)} 个文本块。"
+    )
 
     steps.append(
         f"🔎 BM25 关键词检索完成，"
@@ -1470,99 +1718,161 @@ def agent_chat(
         f"其中双路命中 {hybrid_count} 条。"
     )
 
-    # 没有检索到证据时，不调用大模型
     if not contexts:
-
         steps.append(
-            "⚠️ 没有找到匹配证据，暂不生成推测性回答。"
+            "⚠️ 首次本地检索没有找到候选证据；"
+            "如为普通模式，将继续执行一次扩大检索。"
         )
 
-        print(
-            "=== 检索结束：没有找到证据 ===\n"
+
+    initial_context_count = len(contexts)
+    filtered_contexts: list[dict] = []
+    if contexts:
+        steps.append(
+            "🔍 正在逐条检查检索证据与用户问题的相关性。"
+        )
+        if timing_request_id is not None:
+            relevance_filter_started_at = time.perf_counter()
+        filtered_contexts = filter_relevant_contexts(
+            query=query,
+            contexts=contexts,
+            contextual_query=retrieval_query,
+            conversation_context=conversation_context,
         )
         if timing_request_id is not None:
             _log_agent_chat_timing(
                 timing_request_id,
-                "agent_chat_total",
-                request_started_at,
+                "deepseek_relevance_filter",
+                relevance_filter_started_at,
+                (
+                    f"input_contexts={len(contexts)} "
+                    f"output_contexts={len(filtered_contexts)}"
+                ),
             )
 
-        if comparison_requested:
-            paper_gap = (
-                "本地论文库没有检索到与该比较主题相关的候选论文，"
-                "当前证据不足以进行论文间比较。"
-            )
-        else:
-            paper_gap = (
-                "本地论文库没有检索到与该问题相关的候选论文或片段，"
-                "不能据此推断本地论文的研究结论。"
-            )
-        if mixed_knowledge_query:
-            general_answer = generate_general_knowledge_answer(
-                query=query,
-                conversation_context=conversation_context,
-                intent=intent,
-            )
-            answer = _compose_mixed_knowledge_answer(
-                general_answer,
-                paper_gap,
-            )
-        else:
-            answer = _with_source_label(
-                paper_gap,
-                LOCAL_PAPER_SECTION_LABEL,
-            )
-        return success(
-            {
-                "answer": answer,
-                "steps": steps,
-                "contexts": [],
-                "is_relevant": False,
-                "intent": intent,
-                "knowledge_source": knowledge_source,
-            }
-        )
-
-
-    # 对检索结果进行逐条证据相关性过滤
-    steps.append(
-        "🔍 正在逐条检查检索证据与用户问题的相关性。"
-    )
-
-    if timing_request_id is not None:
-        relevance_filter_started_at = time.perf_counter()
-    filtered_contexts = filter_relevant_contexts(
-        query=query,
-        contexts=contexts,
-        contextual_query=retrieval_query,
-        conversation_context=conversation_context,
-    )
-    if timing_request_id is not None:
-        _log_agent_chat_timing(
-            timing_request_id,
-            "deepseek_relevance_filter",
-            relevance_filter_started_at,
-            (
-                f"input_contexts={len(contexts)} "
-                f"output_contexts={len(filtered_contexts)}"
-            ),
-        )
-
-    # 记录过滤结果
     removed_count = len(contexts) - len(filtered_contexts)
-
+    _log_agent_chat_runtime(
+        "local_filter",
+        input_chunks=len(contexts),
+        accepted_chunks=len(filtered_contexts),
+        rejected_chunks=removed_count,
+        strict_filter_executed=bool(contexts),
+    )
     steps.append(
         f"🧹 证据过滤完成：原始 {len(contexts)} 条，"
         f"保留 {len(filtered_contexts)} 条，"
         f"排除 {removed_count} 条无关证据。"
     )
 
+    expansion_attempted = False
+    needs_expansion = _chat_retrieval_insufficient(
+        contexts,
+        filtered_contexts,
+        comparison_requested=comparison_requested,
+    )
+    if search_depth == "normal" and needs_expansion:
+        expansion_attempted = True
+        auto_expanded_query = _build_expanded_retrieval_query(
+            retrieval_query,
+            wide=False,
+        )
+        expanded_limit = max(10, min(16, retrieval_limit * 2))
+        expanded_candidates = _search_expanded_local_contexts(
+            db,
+            query=auto_expanded_query,
+            paper_id=paper_id,
+            paper_ids=paper_ids,
+            limit=expanded_limit,
+        )
+        original_chunk_ids = {
+            int(item["chunk_id"])
+            for item in contexts
+            if item.get("chunk_id") is not None
+        }
+        new_expanded_candidates = [
+            item
+            for item in expanded_candidates
+            if int(item["chunk_id"]) not in original_chunk_ids
+        ]
+        new_expanded_candidates = _dedupe_chat_contexts(
+            new_expanded_candidates,
+            limit=expanded_limit,
+        )
+        _log_agent_chat_runtime(
+            "expanded_retrieval",
+            executed=True,
+            strategy="hybrid_expanded_auto",
+            query=auto_expanded_query,
+            candidate_chunks=len(expanded_candidates),
+            new_candidates=len(new_expanded_candidates),
+        )
+        steps.append(
+            "🧭 首次证据不足，已自动执行一次扩大本地检索："
+            f"新增 {len(new_expanded_candidates)} 个候选文本块。"
+        )
+        expanded_filtered: list[dict] = []
+        if new_expanded_candidates:
+            expanded_filtered = filter_relevant_contexts(
+                query=query,
+                contexts=new_expanded_candidates,
+                contextual_query=auto_expanded_query,
+                conversation_context=conversation_context,
+            )
+        contexts = _dedupe_chat_contexts(
+            [*contexts, *new_expanded_candidates],
+            limit=max(expanded_limit, len(contexts) + len(new_expanded_candidates)),
+        )
+        filtered_contexts = _dedupe_chat_contexts(
+            [*filtered_contexts, *expanded_filtered],
+            limit=max(expanded_limit, len(contexts)),
+        )
+        _log_agent_chat_runtime(
+            "local_filter",
+            input_chunks=len(new_expanded_candidates),
+            accepted_chunks=len(expanded_filtered),
+            rejected_chunks=(
+                len(new_expanded_candidates) - len(expanded_filtered)
+            ),
+            strict_filter_executed=bool(new_expanded_candidates),
+            phase="expanded",
+        )
+        steps.append(
+            "🧹 扩大检索过滤完成："
+            f"新增候选 {len(new_expanded_candidates)} 条，"
+            f"新增有效证据 {len(expanded_filtered)} 条。"
+        )
+
+    _log_agent_chat_runtime(
+        "retrieval_summary",
+        strategy=(
+            f"{retrieval_strategy}_plus_auto_expansion"
+            if expansion_attempted
+            else retrieval_strategy
+        ),
+        candidate_papers=len(_distinct_paper_ids(contexts)),
+        candidate_chunks=len(contexts),
+        accepted_chunks=len(filtered_contexts),
+        rejected_chunks=len(contexts) - len(filtered_contexts),
+        expansion_attempted=expansion_attempted,
+    )
+
     # 过滤后没有相关证据，拒绝生成答案
     if not filtered_contexts:
 
         steps.append(
-            "⚠️ 没有找到与当前问题实质相关的论文证据，"
-            "已停止回答。"
+            (
+                "⚠️ 首次检索与扩大检索后仍没有找到"
+                if expansion_attempted or search_depth == "wide"
+                else "⚠️ 没有找到"
+            )
+            + "与当前问题实质相关的论文证据，已停止自动论文回答。"
+        )
+        _log_agent_chat_runtime(
+            "no_valid_evidence",
+            expansion_attempted=expansion_attempted,
+            search_depth=search_depth,
+            candidate_chunks=len(contexts),
+            accepted_chunks=0,
         )
 
         print(
@@ -1575,18 +1885,38 @@ def agent_chat(
                 request_started_at,
             )
 
-        if comparison_subqueries:
+        expanded_suffix = (
+            "首次检索及扩大检索后"
+            if expansion_attempted or search_depth == "wide"
+            else "本地论文库"
+        )
+        if not contexts:
             paper_gap = (
-                f"本地论文库检索到 {len(contexts)} 条候选证据，"
+                f"{expanded_suffix}没有检索到与该问题相关的候选论文或片段；"
+                + (
+                    "当前证据不足以进行论文间比较。"
+                    if comparison_requested
+                    else "不能据此推断本地论文的研究结论。"
+                )
+            )
+        elif comparison_requested:
+            paper_gap = (
+                f"{expanded_suffix}共检索到 {len(contexts)} 条候选证据，"
                 "但均未通过相关性过滤；当前证据不足以进行论文间比较。"
             )
         else:
             paper_gap = (
-                f"本地论文库检索到 {len(contexts)} 条候选证据，"
+                f"{expanded_suffix}共检索到 {len(contexts)} 条候选证据，"
                 "但均未通过相关性过滤；当前论文证据不足，"
                 "不能据此总结或推断论文结论。"
             )
         if mixed_knowledge_query:
+            _log_agent_chat_runtime(
+                "deepseek_call",
+                call=True,
+                purpose="mixed_general_explanation",
+                mode="paper_evidence_and_general",
+            )
             general_answer = generate_general_knowledge_answer(
                 query=query,
                 conversation_context=conversation_context,
@@ -1601,6 +1931,16 @@ def agent_chat(
                 paper_gap,
                 LOCAL_PAPER_SECTION_LABEL,
             )
+        _log_agent_chat_runtime(
+            "response",
+            final_mode=(
+                "mixed_evidence_and_general"
+                if mixed_knowledge_query
+                else "local_evidence"
+            ),
+            contexts=0,
+            deepseek_called=mixed_knowledge_query,
+        )
         return success(
             {
                 "answer": answer,
@@ -1790,6 +2130,12 @@ def agent_chat(
                 "⚠️ 比较条件不满足，未生成论文间比较。"
             )
             if mixed_knowledge_query:
+                _log_agent_chat_runtime(
+                    "deepseek_call",
+                    call=True,
+                    purpose="mixed_general_explanation",
+                    mode="comparison_scope_gap",
+                )
                 general_answer = generate_general_knowledge_answer(
                     query=query,
                     conversation_context=conversation_context,
@@ -1804,6 +2150,16 @@ def agent_chat(
                     comparison_not_allowed_reason,
                     LOCAL_PAPER_SECTION_LABEL,
                 )
+            _log_agent_chat_runtime(
+                "response",
+                final_mode=(
+                    "mixed_evidence_and_general"
+                    if mixed_knowledge_query
+                    else "local_evidence_insufficient"
+                ),
+                contexts=0,
+                deepseek_called=mixed_knowledge_query,
+            )
             return success(
                 {
                     "answer": answer,
@@ -1832,6 +2188,18 @@ def agent_chat(
 
     if timing_request_id is not None:
         final_answer_started_at = time.perf_counter()
+    _log_agent_chat_runtime(
+        "deepseek_call",
+        call=True,
+        purpose=(
+            "mixed_rag"
+            if mixed_knowledge_query
+            else "local_evidence_rag"
+        ),
+        context_count=len(answer_contexts),
+        paper_count=len(_distinct_paper_ids(answer_contexts)),
+        comparison_requested=comparison_requested,
+    )
     paper_answer = generate_rag_answer(
         query=query if mixed_knowledge_query else evidence_query,
         contexts=answer_contexts,
@@ -1866,6 +2234,17 @@ def agent_chat(
 
     steps.append(
         "✅ 回答生成完成。"
+    )
+    _log_agent_chat_runtime(
+        "response",
+        final_mode=(
+            "mixed_evidence_and_general"
+            if mixed_knowledge_query
+            else "local_evidence"
+        ),
+        contexts=len(answer_contexts),
+        paper_count=len(_distinct_paper_ids(answer_contexts)),
+        deepseek_called=True,
     )
 
     print(

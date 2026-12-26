@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import math
+import re
+import unicodedata
 from collections import Counter, defaultdict, deque
 from typing import Any, Iterable
 
@@ -13,7 +15,7 @@ from app.models.knowledge_graph import (
     KnowledgeExtractionRun,
     KnowledgeNode,
 )
-from app.models.paper import Paper
+from app.models.paper import Paper, PaperChunk, PaperElement
 from app.services.knowledge_extraction_service import (
     NODE_TYPES,
     RELATION_TYPES,
@@ -38,6 +40,63 @@ RELATION_WEIGHTS = {
     "AUTHORED_BY": 0.25,
     "AFFILIATED_WITH": 0.2,
 }
+_RESEARCH_STATEMENT_SENTENCE_PATTERN = re.compile(
+    r"(?<=[.!?])\s+|(?<=[。！？])"
+)
+_EXPLICIT_LIMITATION_CUE = re.compile(
+    r"(?:"
+    r"\blimitations? of (?:this|our|the present|the current|the proposed)\b|"
+    r"\bthis limitation\b|"
+    r"\b(?:our|the proposed) "
+    r"(?:study|work|method|approach|model|system|framework)\b.{0,120}"
+    r"\b(?:limitations?|drawbacks?|shortcomings?|cannot|fails? to|"
+    r"(?:is|are) limited)\b|"
+    r"\bwe (?:acknowledge|recognize|note|identify|observe)\b.{0,100}"
+    r"\b(?:limitations?|drawbacks?|shortcomings?|cannot|limited)\b|"
+    r"\b(?:a|the|one) "
+    r"(?:key |major |main |primary |important |serious )?"
+    r"(?:limitation|drawback|shortcoming) (?:of|is|was)\b|"
+    r"本研究的?局限|本文的?不足|本文指出.{0,20}(?:局限|不足)|"
+    r"作者.{0,20}(?:局限|不足)"
+    r")",
+    re.IGNORECASE,
+)
+_EXPLICIT_FUTURE_CUE = re.compile(
+    r"(?:"
+    r"\bfuture work (?:will|should|must|can|needs? to|is planned to|"
+    r"includes?|focuses? on)\b|"
+    r"\bfuture (?:research|studies) (?:should|will|must|needs? to)\b|"
+    r"\bwe plan to\b|"
+    r"\bwe will (?:explore|investigate|study|evaluate|extend|apply)\b|"
+    r"\bremains? to be (?:studied|explored|investigated)\b|"
+    r"未来工作(?:将|应|需要|计划)|后续研究(?:将|应|需要)|"
+    r"我们计划|作者提出.{0,20}(?:未来|后续)"
+    r")",
+    re.IGNORECASE,
+)
+_DIRECTION_STOP_WORDS = frozenset(
+    {
+        "about",
+        "also",
+        "and",
+        "are",
+        "for",
+        "from",
+        "into",
+        "method",
+        "more",
+        "our",
+        "paper",
+        "that",
+        "the",
+        "their",
+        "these",
+        "this",
+        "using",
+        "with",
+        "work",
+    }
+)
 
 
 def _loads(value: str | None, default: Any) -> Any:
@@ -758,6 +817,145 @@ def find_relation_path(
     }
 
 
+def _direction_tokens(text: str) -> set[str]:
+    normalized = unicodedata.normalize("NFKC", text).casefold()
+    tokens = {
+        token
+        for token in re.findall(r"[a-z][a-z0-9-]{2,}", normalized)
+        if token not in _DIRECTION_STOP_WORDS
+    }
+    for block in re.findall(r"[\u4e00-\u9fff]{2,}", normalized):
+        tokens.update(
+            f"zh:{block[index:index + 2]}"
+            for index in range(max(0, len(block) - 1))
+        )
+    return tokens
+
+
+def _direction_similarity(left: str, right: str) -> float:
+    left_tokens = _direction_tokens(left)
+    right_tokens = _direction_tokens(right)
+    if not left_tokens or not right_tokens:
+        return 0.0
+    return len(left_tokens & right_tokens) / len(left_tokens | right_tokens)
+
+
+def _explicit_research_statement_groups(
+    db: Session,
+    papers: dict[int, Paper],
+    *,
+    paper_ids: set[int] | None,
+    limit: int,
+) -> list[dict[str, Any]]:
+    if paper_ids is not None and not paper_ids:
+        return []
+    query = (
+        db.query(PaperChunk, PaperElement.section_path)
+        .outerjoin(PaperElement, PaperElement.id == PaperChunk.element_id)
+        .filter(PaperChunk.content_type != "reference")
+    )
+    if paper_ids is not None:
+        query = query.filter(PaperChunk.paper_id.in_(paper_ids))
+    rows = query.order_by(
+        PaperChunk.paper_id.asc(),
+        PaperChunk.page_number.asc(),
+        PaperChunk.chunk_index.asc(),
+        PaperChunk.id.asc(),
+    ).all()
+    groups: list[dict[str, Any]] = []
+    group_counts: Counter[str] = Counter()
+    for chunk, section_path in rows:
+        paper = papers.get(chunk.paper_id)
+        if paper is None:
+            continue
+        normalized_text = " ".join(chunk.text.split())
+        for sentence in _RESEARCH_STATEMENT_SENTENCE_PATTERN.split(
+            normalized_text
+        ):
+            statement = " ".join(sentence.split()).strip()
+            if not 30 <= len(statement) <= 800:
+                continue
+            statement_types: list[str] = []
+            if _EXPLICIT_FUTURE_CUE.search(statement):
+                statement_types.append("future_work")
+            if _EXPLICIT_LIMITATION_CUE.search(statement):
+                statement_types.append("limitation")
+            for statement_type in statement_types:
+                matching = next(
+                    (
+                        group
+                        for group in groups
+                        if group["statement_type"] == statement_type
+                        and _direction_similarity(
+                            group["_representative"],
+                            statement,
+                        )
+                        >= 0.58
+                    ),
+                    None,
+                )
+                evidence = {
+                    "edge_id": f"chunk-{chunk.id}-{len(groups)}",
+                    "paper_id": paper.id,
+                    "paper_title": paper.title,
+                    "page_number": chunk.page_number,
+                    "chunk_id": chunk.id,
+                    "section_path": section_path,
+                    "evidence_text": statement,
+                }
+                if matching is None:
+                    if group_counts[statement_type] >= limit:
+                        continue
+                    label = (
+                        "研究未来方向"
+                        if statement_type == "future_work"
+                        else "研究局限"
+                    )
+                    matching = {
+                        "gap_type": f"paper_explicit_{statement_type}",
+                        "title": f"作者明确报告的{label}：{statement[:96]}",
+                        "description": (
+                            "该条目由论文原文中明确出现的研究局限或未来方向表述"
+                            "提取并归并。它只代表作者或原文所述，不是 Agent 推断，"
+                            "也不能自动外推到其他论文或整个研究领域。"
+                        ),
+                        "paper_ids": [],
+                        "paper_titles": [],
+                        "origin": "paper_explicit",
+                        "statement_type": statement_type,
+                        "section_paths": [],
+                        "evidence": [],
+                        "_representative": statement,
+                    }
+                    groups.append(matching)
+                    group_counts[statement_type] += 1
+                if paper.id not in matching["paper_ids"]:
+                    matching["paper_ids"].append(paper.id)
+                    matching["paper_titles"].append(paper.title)
+                if section_path and section_path not in matching["section_paths"]:
+                    matching["section_paths"].append(section_path)
+                if not any(
+                    item["paper_id"] == paper.id
+                    and item["chunk_id"] == chunk.id
+                    and item["evidence_text"] == statement
+                    for item in matching["evidence"]
+                ):
+                    evidence["edge_id"] = (
+                        f"chunk-{chunk.id}-{len(matching['evidence'])}"
+                    )
+                    matching["evidence"].append(evidence)
+                if len(groups) >= max(1, min(limit * 2, 80)):
+                    break
+            if len(groups) >= max(1, min(limit * 2, 80)):
+                break
+        if len(groups) >= max(1, min(limit * 2, 80)):
+            break
+    for group in groups:
+        group.pop("_representative", None)
+        group["paper_ids"] = sorted(group["paper_ids"])
+    return groups
+
+
 def explore_research_gaps(
     db: Session,
     *,
@@ -803,6 +1001,14 @@ def explore_research_gaps(
         else None
     )
     gaps: list[dict[str, Any]] = []
+    gaps.extend(
+        _explicit_research_statement_groups(
+            db,
+            papers,
+            paper_ids=topic_scoped_paper_ids,
+            limit=limit,
+        )
+    )
     for topic_node_id, paper_ids in topic_papers.items():
         if len(paper_ids) > 2:
             continue
@@ -934,11 +1140,16 @@ def explore_research_gaps(
                 ],
             }
         )
+    gap_priority = {
+        "unresolved_contradiction": 5,
+        "method_without_cross_paper_comparison": 4,
+        "paper_explicit_limitation": 3,
+        "paper_explicit_future_work": 2,
+        "limited_topic_coverage": 1,
+        "single_paper_topic": 0,
+    }
     gaps.sort(
-        key=lambda item: (
-            item["gap_type"] == "unresolved_contradiction",
-            item["gap_type"] == "method_without_cross_paper_comparison",
-        ),
+        key=lambda item: gap_priority.get(item["gap_type"], 0),
         reverse=True,
     )
     selected = gaps[: max(1, min(limit, 100))]
@@ -946,10 +1157,14 @@ def explore_research_gaps(
         "topic_filter": topic.strip() or None,
         "gaps": selected,
         "result_count": len(selected),
-        "method": "deterministic_graph_coverage_rules",
+        "method": (
+            "deterministic_graph_coverage_rules_with_"
+            "explicit_statement_detection"
+        ),
         "disclaimer": (
             "研究空白是基于当前本地图谱覆盖与关系证据的探索提示，"
-            "不是对学术领域事实的自动裁决。"
+            "不是对学术领域事实的自动裁决；标记为 paper_explicit 的条目"
+            "仅摘录和归并论文明确表述，不是系统推断。"
         ),
     }
 

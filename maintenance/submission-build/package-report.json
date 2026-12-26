@@ -1,0 +1,130 @@
+{
+  "generated_at": "2026-11-18T13:47:27.735080+00:00",
+  "zip_path": "C:\\Users\\ranna\\NetResearchAI\\submission\\NetResearchAI_省赛完整提交材料.zip",
+  "zip_bytes": 7540770,
+  "zip_sha256": "364fb7b268730fb5835a22fe1f8b53b1d87f331aa797990862fd38e3e9b08a4e",
+  "zip_entries": [
+    "2026_传智杯省赛/README.md",
+    "2026_传智杯省赛/NetResearchAI_省赛技术文档.docx",
+    "2026_传智杯省赛/NetResearchAI_省赛技术文档.pdf",
+    "2026_传智杯省赛/环境配置与部署说明.md",
+    "2026_传智杯省赛/评审使用说明.md",
+    "2026_传智杯省赛/项目总体架构图.mmd",
+    "2026_传智杯省赛/项目功能清单.md",
+    "2026_传智杯省赛/省赛演示视频脚本.md",
+    "2026_传智杯省赛/省赛演示视频分镜.md",
+    "2026_传智杯省赛/参赛作品介绍.md",
+    "2026_传智杯省赛/省赛提交检查清单.md",
+    "2026_传智杯省赛/技术文档源稿.md",
+    "2026_传智杯省赛/assets/project-architecture.png",
+    "2026_传智杯省赛/assets/rag-flow.png",
+    "2026_传智杯省赛/assets/agent-flow.png",
+    "2026_传智杯省赛/assets/kg-flow.png",
+    "2026_传智杯省赛/assets/knowledge-graph-initial.png",
+    "2026_传智杯省赛/assets/knowledge-graph-node-detail.png",
+    "2026_传智杯省赛/assets/knowledge-graph-analysis.png",
+    "2026_传智杯省赛/材料完整性校验.md"
+  ],
+  "pdf_pages": 18,
+  "pdf_image_count": 7,
+  "docx_image_count": 7,
+  "readmes_synced": true,
+  "files": [
+    {
+      "path": "README.md",
+      "bytes": 18342,
+      "sha256": "04c14185bd8e8099100f8db1239952100e53a63c21c1861d9fb4d4021111e9df"
+    },
+    {
+      "path": "NetResearchAI_省赛技术文档.docx",
+      "bytes": 863443,
+      "sha256": "646065680fbcc249c89671f16adb9cfb168ff95cf5aace898ec557c071c9b7de"
+    },
+    {
+      "path": "NetResearchAI_省赛技术文档.pdf",
+      "bytes": 5963104,
+      "sha256": "416b602a4c72184a4a50cbdca598adf1a71598c652ecbfcb800b9cdda9f9b590"
+    },
+    {
+      "path": "环境配置与部署说明.md",
+      "bytes": 8296,
+      "sha256": "73ae275495e51afd6b84be8a5dda20e0e71b840b04fdb22f35e26b268166d881"
+    },
+    {
+      "path": "评审使用说明.md",
+      "bytes": 5750,
+      "sha256": "05fe355c3fa7cbdbeff38e6260b471769490b162fc58267b0529931601412c5d"
+    },
+    {
+      "path": "项目总体架构图.mmd",
+      "bytes": 960,
+      "sha256": "87a0f865f336bffea98530383f0af9f97dab66031e806a70ec52ae8009efd71c"
+    },
+    {
+      "path": "项目功能清单.md",
+      "bytes": 8570,
+      "sha256": "cef6e10a68cdb91b03f587cc5577a755e426e6fab20f40b5061d276a0dc7bbac"
+    },
+    {
+      "path": "省赛演示视频脚本.md",
+      "bytes": 8125,
+      "sha256": "b19c649ec59cbdc1772a295f0c98c32f6b822cc53c67bff64c50e8ded0a10bef"
+    },
+    {
+      "path": "省赛演示视频分镜.md",
+      "bytes": 4331,
+      "sha256": "b227187dc29fa67f3a8eba303625e63ca549ae48e20bfd2ef21790a98f6ed457"
+    },
+    {
+      "path": "参赛作品介绍.md",
+      "bytes": 5225,
+      "sha256": "db9371abf12aa95ff7d0fdc958d4d5ea200c5faf20898bd4960b49c5e5c86400"
+    },
+    {
+      "path": "省赛提交检查清单.md",
+      "bytes": 3592,
+      "sha256": "d7bdab6da9d490d1a4b703eec2dc7164d8aad15678ea6cd75fbbe279b3624157"
+    },
+    {
+      "path": "技术文档源稿.md",
+      "bytes": 17381,
+      "sha256": "519793826d7e16c3849d6465974ad6813dfe6fc79444929a32827ba36fe52697"
+    },
+    {
+      "path": "assets/project-architecture.png",
+      "bytes": 112097,
+      "sha256": "8b98c92583d1b25aca7e92812542d37a6e84d4c1a476d752c48b5da98622991d"
+    },
+    {
+      "path": "assets/rag-flow.png",
+      "bytes": 91711,
+      "sha256": "8128208662539f9a952be769a88d2203d2d27749ef326029b14c0f70bbe5b70f"
+    },
+    {
+      "path": "assets/agent-flow.png",
+      "bytes": 79161,
+      "sha256": "84a25f336eb410ef347603dc787fa07f79cb7869efc1e63d0057b04ea7c0d78e"
+    },
+    {
+      "path": "assets/kg-flow.png",
+      "bytes": 75537,
+      "sha256": "ed2e64244acaa27127718de740fd0a4f13f580b13b17f6ff419d37536bf4765b"
+    },
+    {
+      "path": "assets/knowledge-graph-initial.png",
+      "bytes": 248032,
+      "sha256": "86e81050f9f04a742410b6973382dab0e7518e5ea4e12470167ca3e600467b7f"
+    },
+    {
+      "path": "assets/knowledge-graph-node-detail.png",
+      "bytes": 198039,
+      "sha256": "f33c8ee18b4fa0c76a44c0e3361d9efc571f0cd9765cc62e709a8c4b637126f6"
+    },
+    {
+      "path": "assets/knowledge-graph-analysis.png",
+      "bytes": 132378,
+      "sha256": "61b80b444355de4040acb42d2a2fe7af92c98a4e747d8c831b1dfa78f53fa525"
+    }
+  ],
+  "valid": true
+}

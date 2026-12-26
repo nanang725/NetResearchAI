@@ -311,6 +311,81 @@ def test_knowledge_graph_analysis_is_data_driven(
     )
 
 
+def test_research_gaps_groups_author_explicit_limitations_and_future_work(
+    isolated_environment,
+):
+    db = isolated_environment["session_factory"]()
+    try:
+        first, _page, _element, first_chunk = _create_paper(
+            db,
+            title="First Evidence Study",
+            file_hash="explicit-first",
+            authors="Alice Author",
+            text=(
+                "Limitations of this study: the proposed method is restricted "
+                "to small synthetic datasets and cannot be demonstrated at "
+                "production scale. Future work will evaluate the method on "
+                "larger benchmarks and broader deployment settings."
+            ),
+        )
+        second, _page, _element, second_chunk = _create_paper(
+            db,
+            title="Second Evidence Study",
+            file_hash="explicit-second",
+            authors="Bob Author",
+            text=(
+                "Limitations of this study: the proposed method is restricted "
+                "to small simulated datasets and cannot be tested at production "
+                "scale. Future work should evaluate the method on larger "
+                "datasets and broader deployment settings."
+            ),
+        )
+        db.commit()
+
+        payload = explore_research_gaps(db, limit=20)
+        limitations = [
+            item
+            for item in payload["gaps"]
+            if item["gap_type"] == "paper_explicit_limitation"
+        ]
+        future_work = [
+            item
+            for item in payload["gaps"]
+            if item["gap_type"] == "paper_explicit_future_work"
+        ]
+
+        assert len(limitations) == 1
+        assert len(future_work) == 1
+        limitation = limitations[0]
+        future = future_work[0]
+        assert limitation["origin"] == "paper_explicit"
+        assert future["origin"] == "paper_explicit"
+        assert limitation["paper_ids"] == sorted([first.id, second.id])
+        assert future["paper_ids"] == sorted([first.id, second.id])
+        assert {
+            evidence["paper_id"]
+            for evidence in limitation["evidence"]
+        } == {first.id, second.id}
+        assert {
+            evidence["paper_id"]
+            for evidence in future["evidence"]
+        } == {first.id, second.id}
+        assert {
+            evidence["chunk_id"]
+            for evidence in limitation["evidence"]
+        } == {first_chunk.id, second_chunk.id}
+        assert all(
+            evidence["page_number"] == 1
+            and evidence["evidence_text"]
+            for item in [limitation, future]
+            for evidence in item["evidence"]
+        )
+        assert "不是 Agent 推断" in limitation["description"]
+        assert "不是系统推断" in payload["disclaimer"]
+    finally:
+        db.close()
+
+
 def test_research_gaps_topic_filter_excludes_unrelated_global_gaps(
     isolated_environment,
 ):

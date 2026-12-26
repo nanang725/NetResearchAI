@@ -466,7 +466,16 @@
               class="page-card gap-card"
             >
               <div class="gap-head">
-                <el-tag type="warning">{{ gap.gap_type }}</el-tag>
+                <el-tag
+                  :type="gap.origin === 'paper_explicit' ? 'success' : 'warning'"
+                >
+                  {{
+                    gap.origin === "paper_explicit"
+                      ? "作者原文明确"
+                      : "系统规则提示"
+                  }}
+                </el-tag>
+                <span>{{ gapTypeLabel(gap.gap_type) }}</span>
                 <span>{{ gap.paper_ids.length }} 篇相关论文</span>
               </div>
               <h4>{{ gap.title }}</h4>
@@ -831,6 +840,17 @@ async function loadGaps() {
   } finally {
     analysisLoading.value = false;
   }
+}
+
+function gapTypeLabel(gapType: string) {
+  return {
+    single_paper_topic: "主题仅见单篇论文",
+    limited_topic_coverage: "主题覆盖有限",
+    method_without_cross_paper_comparison: "方法缺少跨论文比较",
+    unresolved_contradiction: "存在冲突线索",
+    paper_explicit_limitation: "论文明确报告的研究局限",
+    paper_explicit_future_work: "论文明确报告的未来方向",
+  }[gapType] || "研究线索";
 }
 
 function openPaper(paperId: number, pageNumber = 1) {

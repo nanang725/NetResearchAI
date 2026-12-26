@@ -1,5 +1,6 @@
 import hashlib
 import json
+import logging
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -96,6 +97,8 @@ def _mock_comparison_postprocessing(monkeypatch, papers_api):
 
 
 def _comparison_dimension_index(query: str) -> int:
+    if "comparison methods evaluation results trade-offs" in query:
+        return 0
     if "评估方式" in query:
         return 2
     if "实验设计" in query:
@@ -141,8 +144,12 @@ def test_agent_chat_uses_expected_retrieval_limit(
 
     assert response.status_code == 200
     assert response.json()["success"] is True
-    assert search.call_args.kwargs["limit"] == expected_limit
-    assert search.call_count == 1
+    assert search.call_args_list[0].kwargs["limit"] == expected_limit
+    assert search.call_args_list[1].kwargs["limit"] == max(
+        10,
+        min(16, expected_limit * 2),
+    )
+    assert search.call_count == 2
 
 
 def test_general_knowledge_question_does_not_require_local_evidence(
@@ -460,7 +467,7 @@ def test_default_mode_does_not_automatically_switch_to_general(
     assert data["knowledge_source"] == "paper_evidence"
     assert data["contexts"] == []
     assert data["is_relevant"] is False
-    assert search.call_count == 1
+    assert search.call_count == 2
     assert generate_general.call_count == 0
 
 
@@ -518,10 +525,180 @@ def test_filter_zero_can_retry_with_explicit_general_mode(
     assert fallback_data["answer"].startswith(
         "【通用知识解释（非论文证据）】"
     )
-    assert search.call_count == 1
+    assert search.call_count == 2
     assert relevance_filter.call_count == 1
     assert generate_general.call_count == 1
     assert generate_rag.call_count == 0
+
+
+def test_insufficient_evidence_automatically_retries_with_expanded_query(
+    isolated_environment,
+    monkeypatch,
+):
+    import app.api.papers as papers_api
+
+    client = isolated_environment["client"]
+    first = _comparison_context(14, 1401)
+    expanded = _comparison_context(18, 1801)
+    search = Mock(side_effect=[[first], [expanded]])
+    relevance_filter = Mock(
+        side_effect=lambda **kwargs: [
+            item
+            for item in kwargs["contexts"]
+            if item["chunk_id"] == 1801
+        ]
+    )
+    generate_rag = Mock(return_value="扩大检索后找到 BBR 的研究方法证据。")
+    monkeypatch.setattr(papers_api, "search_chunks_hybrid", search)
+    monkeypatch.setattr(
+        papers_api,
+        "filter_relevant_contexts",
+        relevance_filter,
+    )
+    monkeypatch.setattr(papers_api, "generate_rag_answer", generate_rag)
+
+    response = client.post(
+        "/api/papers/agent/chat",
+        params={"query": "TCP 呢？"},
+    )
+
+    assert response.status_code == 200
+    data = response.json()["data"]
+    assert data["is_relevant"] is True
+    assert data["contexts"] == [expanded]
+    assert search.call_count == 2
+    assert relevance_filter.call_count == 2
+    assert "congestion control" in search.call_args_list[1].kwargs["query"]
+    assert any(
+        "自动执行一次扩大本地检索" in step
+        for step in data["steps"]
+    )
+    assert generate_rag.call_count == 1
+
+
+def test_wide_search_performs_one_larger_mixed_retrieval(
+    isolated_environment,
+    monkeypatch,
+):
+    import app.api.papers as papers_api
+
+    client = isolated_environment["client"]
+    search = Mock(return_value=[])
+    relevance_filter = Mock(
+        side_effect=AssertionError("无候选时不应调用相关性过滤")
+    )
+    monkeypatch.setattr(papers_api, "search_chunks_hybrid", search)
+    monkeypatch.setattr(
+        papers_api,
+        "filter_relevant_contexts",
+        relevance_filter,
+    )
+
+    response = client.post(
+        "/api/papers/agent/chat",
+        params={
+            "query": "现在的研究是不是还有问题？",
+            "search_depth": "wide",
+        },
+    )
+
+    assert response.status_code == 200
+    data = response.json()["data"]
+    assert search.call_count == 1
+    call = search.call_args.kwargs
+    assert call["limit"] == 12
+    assert "limitations challenges open problems" in call["query"]
+    assert "abstract introduction discussion conclusion" in call["query"]
+    assert any("扩大检索" in step for step in data["steps"])
+    assert data["contexts"] == []
+
+
+def test_short_follow_up_uses_conversation_context_and_expands(
+    isolated_environment,
+    monkeypatch,
+):
+    import app.api.papers as papers_api
+
+    client = isolated_environment["client"]
+    search = Mock(return_value=[])
+    monkeypatch.setattr(papers_api, "search_chunks_hybrid", search)
+
+    response = client.post(
+        "/api/papers/agent/chat",
+        params={"query": "有什么不足？"},
+        json=[
+            {
+                "role": "user",
+                "content": "有哪些网络故障诊断论文？",
+            },
+            {
+                "role": "assistant",
+                "content": "MSADM 和 SADE 研究了网络故障诊断。",
+            },
+        ],
+    )
+
+    assert response.status_code == 200
+    assert search.call_count == 2
+    first_query = search.call_args_list[0].kwargs["query"]
+    second_query = search.call_args_list[1].kwargs["query"]
+    assert "有什么不足？" in first_query
+    assert (
+        "MSADM" in first_query
+        or "网络故障诊断" in first_query
+    )
+    assert "limitations challenges open problems" in second_query
+
+
+def test_agent_chat_emits_structured_retrieval_and_mode_logs(
+    isolated_environment,
+    monkeypatch,
+    caplog,
+):
+    import app.api.papers as papers_api
+
+    client = isolated_environment["client"]
+    context = _comparison_context(14, 1401)
+    monkeypatch.setattr(
+        papers_api,
+        "search_chunks_hybrid",
+        Mock(return_value=[context]),
+    )
+    monkeypatch.setattr(
+        papers_api,
+        "filter_relevant_contexts",
+        lambda **kwargs: kwargs["contexts"],
+    )
+    monkeypatch.setattr(
+        papers_api,
+        "generate_rag_answer",
+        Mock(return_value="可核验回答"),
+    )
+    caplog.set_level(logging.INFO, logger="app.api.papers")
+
+    response = client.post(
+        "/api/papers/agent/chat",
+        params={"query": "分析 TCP 拥塞控制的建模方法。"},
+    )
+
+    assert response.status_code == 200
+    logs = "\n".join(
+        record.getMessage()
+        for record in caplog.records
+    )
+    assert "stage=request" in logs
+    assert "分析 TCP 拥塞控制的建模方法" in logs
+    assert "stage=local_retrieval" in logs
+    assert "executed=True" in logs
+    assert "candidate_papers=1" in logs
+    assert "candidate_chunks=1" in logs
+    assert "stage=local_filter" in logs
+    assert "accepted_chunks=1" in logs
+    assert "stage=retrieval_summary" in logs
+    assert "stage=deepseek_call" in logs
+    assert "purpose='local_evidence_rag'" in logs
+    assert "stage=response" in logs
+    assert "final_mode='local_evidence'" in logs
 
 
 def test_answer_mode_rejects_unknown_values(
@@ -538,6 +715,15 @@ def test_answer_mode_rejects_unknown_values(
     )
 
     assert response.status_code == 422
+
+    invalid_depth = client.post(
+        "/api/papers/agent/chat",
+        params={
+            "query": "解释 TCP 拥塞控制。",
+            "search_depth": "unbounded",
+        },
+    )
+    assert invalid_depth.status_code == 422
 
 
 def test_general_answer_failure_propagates_real_error(
@@ -975,7 +1161,10 @@ def test_title_in_query_resolves_paper_id_and_scopes_retrieval(
     data = response.json()["data"]
     assert data["intent"] == "paper_qa"
     assert search.call_count == 1
-    assert search.call_args.kwargs["paper_id"] == paper_id
+    assert all(
+        call.kwargs["paper_id"] == paper_id
+        for call in search.call_args_list
+    )
     assert data["contexts"] == [selected_context]
     assert {
         item["paper_id"] for item in data["contexts"]
@@ -1026,8 +1215,11 @@ def test_explicit_paper_id_prevents_cross_paper_subqueries(
 
     assert response.status_code == 200
     data = response.json()["data"]
-    assert search.call_count == 1
-    assert search.call_args.kwargs["paper_id"] == paper_id
+    assert search.call_count == 2
+    assert all(
+        call.kwargs["paper_id"] == paper_id
+        for call in search.call_args_list
+    )
     assert data["contexts"] == [context]
     assert all(
         "跨论文比较检索" not in step
@@ -1376,7 +1568,7 @@ def test_agent_chat_decomposes_broad_cross_paper_comparison(
 
     assert response.status_code == 200
     assert response.json()["success"] is True
-    assert search.call_count == 3
+    assert search.call_count == 4
     queries = [
         call.kwargs["query"] for call in search.call_args_list
     ]
@@ -1508,7 +1700,7 @@ def test_comparison_filter_zero_stops_before_grouping_and_explains_gap(
     assert response.status_code == 200
     data = response.json()["data"]
     assert data["intent"] == "comparative_analysis"
-    assert search.call_count == 3
+    assert search.call_count == 4
     assert all(
         call.kwargs["paper_id"] is None
         for call in search.call_args_list
@@ -1918,9 +2110,12 @@ def test_normal_full_library_question_does_not_supplement_papers(
 
     assert response.status_code == 200
     assert response.json()["success"] is True
-    assert search.call_count == 1
-    assert search.call_args.kwargs["paper_id"] is None
-    assert search.call_args.kwargs["limit"] == 5
+    assert search.call_count == 2
+    assert all(
+        call.kwargs["paper_id"] is None
+        for call in search.call_args_list
+    )
+    assert search.call_args_list[0].kwargs["limit"] == 5
 
 
 def test_comparison_answer_handles_partial_dimension_coverage():

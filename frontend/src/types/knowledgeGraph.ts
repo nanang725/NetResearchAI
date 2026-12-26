@@ -155,18 +155,25 @@ export interface KnowledgeGap {
     | "single_paper_topic"
     | "limited_topic_coverage"
     | "method_without_cross_paper_comparison"
-    | "unresolved_contradiction";
+    | "unresolved_contradiction"
+    | "paper_explicit_limitation"
+    | "paper_explicit_future_work";
   title: string;
   description: string;
   paper_ids: number[];
   paper_titles?: string[];
   topic?: string;
   method?: string;
+  origin?: "paper_explicit" | "deterministic_gap";
+  statement_type?: "limitation" | "future_work";
+  section_paths?: string[];
   evidence: Array<{
-    edge_id: number;
+    edge_id: number | string;
     paper_id: number;
+    paper_title?: string;
     page_number: number;
     chunk_id: number;
+    section_path?: string | null;
     evidence_text: string;
   }>;
 }

@@ -248,6 +248,66 @@ def _load_completed_node_outputs(
     return outputs
 
 
+def _completed_analysis_context(
+    completed_outputs: dict[str, dict[str, Any]],
+    *,
+    max_nodes: int = 6,
+    max_chars: int = 6000,
+) -> str | None:
+    """Format completed node analyses without promoting them to source evidence."""
+    entries: list[str] = []
+    used_chars = 0
+    for node_key, output in completed_outputs.items():
+        if not isinstance(output, dict) or len(entries) >= max_nodes:
+            continue
+        tool_name: str | None = None
+        analysis_payload: Any = None
+        if isinstance(output.get("comparison"), dict):
+            tool_name = "compare_papers"
+            comparison = output["comparison"]
+            analysis_payload = {
+                "title": comparison.get("title"),
+                "sections": comparison.get("sections", []),
+                "dimension_comparison": comparison.get(
+                    "dimension_comparison",
+                    [],
+                ),
+            }
+        elif isinstance(output.get("analysis"), dict):
+            tool_name = "analyze_paper_evidence"
+            analysis_payload = output["analysis"]
+        elif isinstance(output.get("methods"), list):
+            tool_name = "compare_knowledge_methods"
+            analysis_payload = {
+                "shared_methods": output.get("shared_methods", []),
+                "unique_methods": output.get("unique_methods", []),
+            }
+        elif isinstance(output.get("gaps"), list):
+            tool_name = "explore_research_gaps"
+            analysis_payload = output["gaps"][:10]
+        elif isinstance(output.get("outline"), dict):
+            tool_name = "generate_research_outline"
+            analysis_payload = output["outline"]
+        if tool_name is None or analysis_payload is None:
+            continue
+        rendered = json.dumps(
+            analysis_payload,
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        remaining = max_chars - used_chars
+        if remaining <= 120:
+            break
+        rendered = rendered[: min(2400, remaining)]
+        entry = (
+            f"- node={node_key} tool={tool_name}\n"
+            f"  result={rendered}"
+        )
+        entries.append(entry)
+        used_chars += len(entry)
+    return "\n".join(entries) or None
+
+
 def _plan_node_for_run(
     run: ResearchAgentRun,
     node: ResearchAgentNode,
@@ -1624,6 +1684,7 @@ def _llm_report_bounded(
     consume_llm_call: Callable[[], None],
     deadline: datetime | None = None,
     evidence_quality: dict[str, dict[str, Any]] | None = None,
+    completed_analysis: str | None = None,
 ) -> tuple[ReportModelOutput, list[dict[str, Any]]]:
     evidence_quality = evidence_quality or {}
     source_text = "\n\n".join(
@@ -1637,6 +1698,16 @@ def _llm_report_bounded(
             f"excerpt: {item.excerpt}"
         )
         for index, item in enumerate(evidence, start=1)
+    )
+    completed_analysis_section = (
+        (
+            "\n\nCompleted node analysis summaries. These are agent "
+            "synthesis or organization of the supplied sources, not new "
+            "evidence and not citation source IDs:\n"
+            f"{completed_analysis}"
+        )
+        if completed_analysis
+        else ""
     )
     settings = get_settings()
     client = get_llm_client()
@@ -1655,10 +1726,14 @@ def _llm_report_bounded(
                 f"Research goal: {run.goal}\n\n"
                 f"Topic: {run.topic}\n"
                 f"Research question: {run.research_question}\n\n"
-                f"Available sources:\n{source_text}\n\n"
+                f"Available sources:\n{source_text}"
+                f"{completed_analysis_section}\n\n"
                 "Write for a beginner who may know nothing about the topic. "
                 "First explain core concepts using only the supplied sources, "
-                "then organize evidence by theme rather than by tool calls. "
+                "then organize evidence by theme. Use completed node "
+                "analyses only to organize and synthesize the supplied "
+                "sources; never treat them as evidence or cite node names "
+                "as source IDs. "
                 "Explain common ground and differences across papers. Clearly "
                 "separate claims explicitly supported by papers "
                 "(claim_kind=paper_evidence), your own constrained organization "
@@ -1995,6 +2070,9 @@ def _finalize_run(
                 if run.started_at
                 else None
             )
+            completed_analysis = _completed_analysis_context(
+                _load_completed_node_outputs(db, run.id)
+            )
             try:
                 report, report_diagnostics = _llm_report_bounded(
                     run,
@@ -2003,6 +2081,7 @@ def _finalize_run(
                     consume_llm_call=consume_report_call,
                     deadline=report_deadline,
                     evidence_quality=quality,
+                    completed_analysis=completed_analysis,
                 )
                 report_generation_mode = "llm"
             except ReportGenerationError as exc:

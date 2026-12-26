@@ -700,6 +700,13 @@ def test_agent_chat_openapi_documents_responses_without_changing_request_contrac
         "general_knowledge",
     ]
     assert parameters["answer_mode"]["schema"]["default"] == "auto"
+    assert parameters["search_depth"]["in"] == "query"
+    assert parameters["search_depth"]["required"] is False
+    assert parameters["search_depth"]["schema"]["enum"] == [
+        "normal",
+        "wide",
+    ]
+    assert parameters["search_depth"]["schema"]["default"] == "normal"
 
     assert operation["requestBody"].get("required", False) is False
     history_schema = operation["requestBody"]["content"]["application/json"]["schema"]

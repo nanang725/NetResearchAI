@@ -3778,6 +3778,117 @@ def test_final_report_json_repair_uses_remaining_budget(monkeypatch):
     )
 
 
+def test_final_report_receives_completed_compare_and_analysis_summaries(
+    monkeypatch,
+):
+    completed_context = executor._completed_analysis_context(
+        {
+            "search": {
+                "sources": [{"paper_id": 999}],
+                "result_count": 1,
+            },
+            "compare": {
+                "comparison": {
+                    "title": "Method comparison",
+                    "sections": ["compared methods"],
+                    "dimension_comparison": ["method dimension"],
+                },
+                "sources": [{"paper_id": 1}],
+            },
+            "analyze": {
+                "analysis": {
+                    "overview": "Single-paper analysis summary.",
+                    "findings": ["traceable finding"],
+                },
+                "sources": [{"paper_id": 1}],
+            },
+        }
+    )
+    assert completed_context is not None
+    assert "node=compare tool=compare_papers" in completed_context
+    assert "node=analyze tool=analyze_paper_evidence" in completed_context
+    assert "Method comparison" in completed_context
+    assert "Single-paper analysis summary." in completed_context
+    assert "node=search" not in completed_context
+    assert '"paper_id":999' not in completed_context
+
+    valid_report = {
+        "title": "Evidence Report",
+        "executive_summary": "The report is grounded in S1.",
+        "sections": [
+            {
+                "heading": "Comparison",
+                "content": "The supplied sources support a comparison.",
+                "citation_ids": ["S1"],
+            }
+        ],
+        "limitations": "Only one source is available.",
+    }
+
+    class CaptureReportLLM:
+        def __init__(self):
+            self.calls = []
+            self.chat = SimpleNamespace(
+                completions=SimpleNamespace(create=self.create),
+            )
+
+        def create(self, **kwargs):
+            self.calls.append(kwargs)
+            return SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        message=SimpleNamespace(
+                            content=json.dumps(valid_report)
+                        ),
+                        finish_reason="stop",
+                    )
+                ]
+            )
+
+    llm = CaptureReportLLM()
+    monkeypatch.setattr(executor, "get_llm_client", lambda: llm)
+    monkeypatch.setattr(
+        executor,
+        "get_settings",
+        lambda: SimpleNamespace(
+            llm_api_key="configured",
+            llm_model_name="test-model",
+        ),
+    )
+    run = SimpleNamespace(
+        goal="Compare evidence",
+        topic="Evidence comparison",
+        research_question="What does the evidence support?",
+    )
+    evidence = [
+        SimpleNamespace(
+            source_type="local_full_text",
+            title="Paper",
+            paper_id=1,
+            page_number=2,
+            chunk_id=3,
+            arxiv_id=None,
+            excerpt="Verifiable local evidence.",
+        )
+    ]
+
+    report, diagnostics = executor._llm_report_bounded(
+        run,
+        evidence,
+        max_attempts=1,
+        consume_llm_call=lambda: None,
+        completed_analysis=completed_context,
+    )
+
+    assert report.title == "Evidence Report"
+    assert diagnostics == []
+    prompt = llm.calls[0]["messages"][1]["content"]
+    assert "Completed node analysis summaries" in prompt
+    assert completed_context in prompt
+    assert "not new evidence" in prompt
+    assert "never treat them as evidence" in prompt
+
+
 def test_compare_papers_reserves_final_report_llm_call():
     spec = TOOL_REGISTRY.get("compare_papers")
 

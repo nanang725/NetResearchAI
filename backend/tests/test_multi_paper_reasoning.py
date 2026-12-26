@@ -419,7 +419,14 @@ def test_agent_chat_searches_selected_papers_independently(
         first_id,
         second_id,
     }
-    assert search.call_count == 2
+    # Two selected papers are searched independently for the original query
+    # and each comparison dimension.
+    assert search.call_count == 6
+    assert len({call.kwargs["query"] for call in search.call_args_list}) == 3
+    assert all(
+        call.kwargs["paper_id"] in {first_id, second_id}
+        for call in search.call_args_list
+    )
     assert {
         context["paper_id"]
         for context in response.json()["data"]["contexts"]
@@ -500,5 +507,6 @@ def test_agent_chat_refuses_when_selected_papers_have_no_evidence(
     data = response.json()["data"]
     assert data["contexts"] == []
     assert data["is_relevant"] is False
-    assert "未找到" in data["answer"]
+    assert "没有检索到" in data["answer"]
+    assert "当前证据不足以进行论文间比较" in data["answer"]
     generate.assert_not_called()
